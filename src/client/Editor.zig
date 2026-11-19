@@ -11,6 +11,7 @@ const gate = @import("gate.zig");
 const challenge = @import("challenge.zig");
 const selection = @import("selection.zig");
 const blueprint = @import("blueprint.zig");
+const clipboard = @import("clipboard.zig");
 const panels = @import("panels.zig");
 const frame_mod = @import("frame.zig");
 const font = @import("font.zig");
@@ -74,6 +75,11 @@ power_dirty: bool = true,
 boards: std.ArrayList(challenge.Board) = .empty,
 /// What's selected with the pointer tool (see selection.zig).
 selected: selection.Selection = .{},
+/// What Ctrl/Cmd+C copied (see clipboard.zig): cells relative to its
+/// top-left, no pins. Pasted as often as you like.
+clip: ?blueprint.Blueprint = null,
+/// Ctrl/Cmd+V is waiting for a click to place `clip` (cursor tool).
+pasting: bool = false,
 /// Local replica of the frames (challenge boards, pasted components).
 frames: frame_mod.Frames = .empty,
 /// Counter for new frame uids (see `newFrameUid`).
@@ -616,6 +622,87 @@ pub fn deleteSelection(ed: *Editor) void {
     ed.rebuild();
 }
 
+/// Copy the selection to the clipboard. Returns false if nothing is selected.
+pub fn copySelection(ed: *Editor) bool {
+    selection.prune(ed.world(), &ed.selected);
+    const copy = (clipboard.capture(ed.gpa, ed.world(), &ed.selected) catch return false) orelse return false;
+    if (ed.clip) |*old| old.deinit(ed.gpa);
+    ed.clip = copy.bp;
+    return true;
+}
+
+/// Copy the selection, then delete it.
+pub fn cutSelection(ed: *Editor) void {
+    if (ed.copySelection()) ed.deleteSelection();
+}
+
+/// Start pasting the clipboard: a ghost follows the pointer until a click
+/// places it (see tools/pointer.zig) or Escape cancels.
+pub fn startPaste(ed: *Editor) void {
+    if (ed.clip == null) return;
+    ed.setTool(.pointer);
+    ed.pasting = true;
+    ed.rebuild();
+}
+
+pub fn cancelPaste(ed: *Editor) void {
+    ed.pasting = false;
+    ed.rebuild();
+}
+
+/// Paste a copy with its top-left at `origin`, with new module uids, and
+/// select it. Returns false (placing nothing) if it doesn't fit.
+fn placeCopy(ed: *Editor, bp: *const blueprint.Blueprint, origin: grid.Cell) bool {
+    if (!ed.connected or ed.my_id == 0) return false;
+    if (!clipboard.fits(ed.world(), bp, origin)) return false;
+    ed.pasteCircuit(bp, origin);
+    clipboard.selectPasted(ed.gpa, ed.world(), bp, origin, &ed.selected) catch {};
+    ed.rebuild();
+    return true;
+}
+
+/// Place the clipboard centered on `center` and stop pasting. Returns false
+/// (still pasting) if it doesn't fit there.
+pub fn pasteAt(ed: *Editor, center: grid.Cell) bool {
+    const bp = if (ed.clip) |*bp| bp else return false;
+    if (!ed.placeCopy(bp, bp.originForCenter(center))) return false;
+    ed.pasting = false;
+    return true;
+}
+
+/// Paste a copy of the selection next to it (right of it, else below, else
+/// further right) and select the copy. The clipboard is left alone.
+pub fn duplicateSelection(ed: *Editor) bool {
+    selection.prune(ed.world(), &ed.selected);
+    var copy = (clipboard.capture(ed.gpa, ed.world(), &ed.selected) catch return false) orelse return false;
+    defer copy.bp.deinit(ed.gpa);
+    const o = copy.origin;
+    const s = copy.bp.size;
+    if (ed.placeCopy(&copy.bp, .{ .x = o.x + s.x + 1, .y = o.y })) return true;
+    if (ed.placeCopy(&copy.bp, .{ .x = o.x, .y = o.y + s.y + 1 })) return true;
+    for (2..10) |k| {
+        if (ed.placeCopy(&copy.bp, .{ .x = o.x + @as(i32, @intCast(k)) * (s.x + 1), .y = o.y })) return true;
+    }
+    return false;
+}
+
+/// Ghost of the clipboard centered on `center`: red on cells that are taken
+/// (and on its modules if it doesn't fit).
+pub fn drawPasteGhost(ed: *const Editor, b: *gpu.Batch, center: grid.Cell) void {
+    const bp = if (ed.clip) |*bp| bp else return;
+    const origin = bp.originForCenter(center);
+    const fits = clipboard.fits(ed.world(), bp, origin);
+    if (!fits) for (bp.frames.items) |sf| {
+        b.rectWorld(grid.origin(blueprint.shift(sf.anchor, origin)), cellsToWorld(sf.size), 0, withAlpha(theme.red, 0.25));
+    };
+    for (bp.tiles.items) |op| {
+        const c = blueprint.shift(op.node.cell, origin);
+        const taken = ed.tiles.contains(.top(c)) or ed.tiles.contains(.under(c));
+        b.rectWorld(grid.origin(c), .{ grid.size, grid.size }, 0, if (taken) withAlpha(theme.red, 0.45) else withAlpha(theme.accent, 0.12));
+    }
+    drawBlueprint(b, bp, 0, origin, false);
+}
+
 /// Delete the (outermost) module containing `cell`, with everything in it.
 pub fn removeModuleAt(ed: *Editor, cell: grid.Cell) bool {
     if (frame_mod.moduleAt(&ed.frames, cell) == null) return false;
@@ -1091,6 +1178,16 @@ fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
             ed.rebuild();
         },
         .delete => if (ed.tool() == .pointer) ed.deleteSelection(),
+        .copy => _ = ed.copySelection(),
+        .cut => if (ed.tool() == .pointer) ed.cutSelection(),
+        .paste => ed.startPaste(),
+        .duplicate => if (ed.tool() == .pointer) {
+            _ = ed.duplicateSelection();
+        },
+        .cancel => if (ed.pasting) ed.cancelPaste() else if (ed.tool() == .pointer) {
+            ed.selected.clear();
+            ed.rebuild();
+        },
         .zoom_in => ed.camera.zoomSmooth(cx, cy, 1.25),
         .zoom_out => ed.camera.zoomSmooth(cx, cy, 0.8),
         .zoom_reset => ed.camera.zoomTo(cx, cy, 1),

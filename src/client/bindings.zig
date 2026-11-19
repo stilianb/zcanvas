@@ -16,6 +16,17 @@ pub const Action = union(enum) {
     rotate: i8,
     /// Delete the selection (cursor tool).
     delete,
+    /// Copy the selection to the clipboard (cursor tool; see clipboard.zig).
+    copy,
+    /// Copy the selection, then delete it.
+    cut,
+    /// Show the clipboard under the pointer; a click places it (switches to
+    /// the cursor tool).
+    paste,
+    /// Paste a copy of the selection right next to it.
+    duplicate,
+    /// Cancel a pending paste, or else clear the selection.
+    cancel,
     zoom_in,
     zoom_out,
     zoom_reset,
@@ -58,6 +69,11 @@ pub const keys = [_]KeyBinding{
     .{ .key = "Home", .action = .home },
     .{ .key = "Delete", .action = .delete },
     .{ .key = "Backspace", .action = .delete },
+    .{ .key = "c", .ctrl = true, .action = .copy },
+    .{ .key = "x", .ctrl = true, .action = .cut },
+    .{ .key = "v", .ctrl = true, .action = .paste },
+    .{ .key = "d", .ctrl = true, .action = .duplicate },
+    .{ .key = "Escape", .action = .cancel },
 };
 
 /// Toolbar buttons, left to right (top center of the screen).

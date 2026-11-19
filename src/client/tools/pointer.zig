@@ -6,6 +6,10 @@
 //! - Drag from an empty cell: select everything the box touches
 //!   (hold Shift to add to the selection).
 //! - Click an empty cell: clear the selection. Delete / Backspace deletes it.
+//! - Ctrl/Cmd+C copies the selection, Ctrl/Cmd+X cuts it, Ctrl/Cmd+D
+//!   duplicates it next to itself. Ctrl/Cmd+V shows the copy under the
+//!   pointer (red where it doesn't fit); click to place it (the copy is then
+//!   selected), Escape or right click to cancel. See clipboard.zig.
 //! - Drag a challenge pin: move it to another cell on its board's border.
 //! - Drag a board's corner handle: resize the board (pins on the right and
 //!   bottom edges follow those edges).
@@ -125,6 +129,14 @@ fn resizeTarget(f: frame_mod.Frame, w: [2]f32) grid.Cell {
 
 fn pointerDown(ed: *Editor, p: input.Pointer) void {
     const cell = grid.cellAt(p.wx, p.wy);
+    if (ed.pasting) {
+        switch (p.button) {
+            .left => _ = ed.pasteAt(cell),
+            .right => ed.cancelPaste(),
+            else => {},
+        }
+        return;
+    }
     if (p.button == .right) {
         if (!ed.removeBoardAt(cell)) _ = ed.removeModuleAt(cell);
         return;
@@ -148,7 +160,9 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
 fn pointerMove(ed: *Editor, p: input.Pointer) void {
     const d: *Drag = if (drag) |*dr| dr else {
         const cell = grid.cellAt(p.wx, p.wy);
-        const css = if (handleAt(ed, .{ p.wx, p.wy }) != null)
+        const css = if (ed.pasting)
+            "copy"
+        else if (handleAt(ed, .{ p.wx, p.wy }) != null)
             "nwse-resize"
         else if (isPin(ed, cell))
             "grab"
@@ -225,6 +239,7 @@ fn pointerUp(ed: *Editor, _: input.Pointer) void {
 
 fn deactivate(ed: *Editor) void {
     drag = null;
+    ed.pasting = false;
     ed.selected.clear();
     ed.rebuild();
 }
@@ -241,8 +256,8 @@ fn withAlpha(argb: u32, alpha: f32) u32 {
     return (argb & 0x00ffffff) | (a << 24);
 }
 
-/// Selection highlight, the marquee box, and ghosts of what a drag will do
-/// (red where it doesn't fit).
+/// Selection highlight, the marquee box, and ghosts of what a drag or a
+/// pending paste will do (red where it doesn't fit).
 fn drawOverlay(ed: *Editor, b: *gpu.Batch) void {
     const px = 1 / ed.camera.scale(); // one device pixel in world units
     const line_t = @max(1, @round(ed.dpr())) * px;
@@ -270,6 +285,7 @@ fn drawOverlay(ed: *Editor, b: *gpu.Batch) void {
         b.rectWorld(grid.origin(selection.shifted(c, delta)), .{ grid.size, grid.size }, 0, withAlpha(hl, 0.18));
     }
     if (moving) drawGhost(ed, b, delta);
+    if (ed.pasting) if (ed.hoveredCell()) |c| ed.drawPasteGhost(b, c);
 
     const d = drag orelse return;
     if (!d.dragging) return;
