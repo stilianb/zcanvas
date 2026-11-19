@@ -16,6 +16,11 @@
 //! challenge id (`color`) and pin index (`part`); pins can sit anywhere on
 //! the border, and the board can be resized.
 //!
+//! A *custom* board (`protocol.custom_challenge`) is a board with no truth
+//! table, where a user designs a component of their own: it has however many
+//! pins the user added (indices 0, 1, 2... per kind, labelled A, B, C... and
+//! Y, Z, U...), and is never checked. Its name is in its frame.
+//!
 //! To add a challenge, append it to `list`. Never reorder or remove entries:
 //! a challenge's index is its id on the wire.
 const std = @import("std");
@@ -127,18 +132,32 @@ pub fn inputOn(c: *const Challenge, combo: usize, i: usize) bool {
 const default_in = [_][]const u8{ "A", "B", "C", "D", "E", "F" };
 const default_out = [_][]const u8{ "Y", "Z", "U", "V" };
 
+fn defaultInputName(i: usize) []const u8 {
+    return if (i < default_in.len) default_in[i] else "?";
+}
+
+fn defaultOutputName(i: usize) []const u8 {
+    return if (i < default_out.len) default_out[i] else hex[i % 16];
+}
+
 pub fn inputName(c: *const Challenge, i: usize) []const u8 {
     if (c.in_names) |n| return n[i];
-    return if (i < default_in.len) default_in[i] else "?";
+    return defaultInputName(i);
 }
 
 pub fn outputName(c: *const Challenge, i: usize) []const u8 {
     if (c.out_names) |n| return n[i];
-    return if (i < default_out.len) default_out[i] else hex[i % 16];
+    return defaultOutputName(i);
 }
 
-/// Label of a pin (or port) of challenge `id`.
+/// Label of a pin (or port) of challenge `id`. Custom components' pins are
+/// labelled by index (A, B, C... and Y, Z, U...), so every client can draw
+/// them without the blueprint.
 pub fn pinName(id: u8, kind: PinKind, i: usize) []const u8 {
+    if (id == protocol.custom_challenge) return switch (kind) {
+        .input => defaultInputName(i),
+        .output => defaultOutputName(i),
+    };
     const c = get(id) orelse return "?";
     return switch (kind) {
         .input => if (i < c.inputs) inputName(c, i) else "?",
@@ -229,19 +248,37 @@ pub const Board = struct {
     uid: u32,
     anchor: Cell,
     size: Cell,
+    /// Challenge id, or `protocol.custom_challenge`.
     id: u8,
+    /// Custom boards: the name, and how many pins of each kind there are.
+    name: protocol.Name = @splat(0),
+    n_in: u8 = 0,
+    n_out: u8 = 0,
     /// Where each pin is.
     inputs: [protocol.max_challenge_inputs]Cell = undefined,
     outputs: [protocol.max_challenge_outputs]Cell = undefined,
     /// `got[combo]`: the output bits the circuit produced for that combo.
     got: [1 << protocol.max_challenge_inputs]u16 = @splat(0),
 
+    pub fn isCustom(b: *const Board) bool {
+        return b.id == protocol.custom_challenge;
+    }
+
+    /// The board's challenge. Not for custom boards.
     pub fn challenge(b: *const Board) *const Challenge {
         return &list[b.id];
     }
 
+    pub fn inputCount(b: *const Board) usize {
+        return if (get(b.id)) |c| c.inputs else b.n_in;
+    }
+
+    pub fn outputCount(b: *const Board) usize {
+        return if (get(b.id)) |c| c.outputs else b.n_out;
+    }
+
     pub fn frame(b: *const Board) protocol.Frame {
-        return .{ .uid = b.uid, .kind = .board, .challenge = b.id, .anchor = b.anchor, .size = b.size };
+        return .{ .uid = b.uid, .kind = .board, .challenge = b.id, .anchor = b.anchor, .size = b.size, .name = b.name };
     }
 
     pub fn pinCell(b: *const Board, kind: PinKind, i: usize) Cell {
@@ -252,23 +289,32 @@ pub const Board = struct {
         return b.got[combo] == b.challenge().table[combo];
     }
 
+    /// Rows that pass (0 for a custom board: it has no table).
     pub fn passed(b: *const Board) usize {
+        if (b.isCustom()) return 0;
         var n: usize = 0;
         for (0..combos(b.challenge())) |k| n += @intFromBool(b.rowOk(k));
         return n;
     }
 
+    /// Every row passes. Never true for a custom board.
     pub fn solved(b: *const Board) bool {
+        if (b.isCustom()) return false;
         return b.passed() == combos(b.challenge());
     }
 };
 
 /// Find every complete board: a board frame with all of its challenge's pins
-/// on its border.
+/// on its border. Custom boards always count, with the pins on their border
+/// numbered 0, 1, 2... (a pin past a gap in the numbering is left out).
 pub fn findBoards(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, frames: *const frame_mod.Frames, out: *std.ArrayList(Board)) !void {
     out.clearRetainingCapacity();
     for (frames.values()) |f| {
         if (f.kind != .board) continue;
+        if (f.challenge == protocol.custom_challenge) {
+            try out.append(gpa, customBoard(tiles, f));
+            continue;
+        }
         const c = get(f.challenge) orelse continue;
         var b: Board = .{ .uid = f.uid, .anchor = f.anchor, .size = f.size, .id = f.challenge };
         var have_in: u32 = 0;
@@ -292,6 +338,31 @@ pub fn findBoards(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, frames: *
         const all_out = (@as(u32, 1) << @intCast(c.outputs)) - 1;
         if (have_in == all_in and have_out == all_out) try out.append(gpa, b);
     }
+}
+
+/// A custom board frame and the pins on its border.
+fn customBoard(tiles: *const circuit.Tiles, f: protocol.Frame) Board {
+    var b: Board = .{ .uid = f.uid, .anchor = f.anchor, .size = f.size, .id = f.challenge, .name = f.name };
+    var have_in: u32 = 0;
+    var have_out: u32 = 0;
+    for (tiles.keys(), tiles.values()) |n, t| {
+        if (n.layer != .top or !frame_mod.onBorder(f, n.cell)) continue;
+        const pin = pinOf(t) orelse continue;
+        if (pin.id != f.challenge) continue;
+        switch (pin.kind) {
+            .input => if (pin.index < protocol.max_challenge_inputs) {
+                b.inputs[pin.index] = n.cell;
+                have_in |= @as(u32, 1) << @intCast(pin.index);
+            },
+            .output => if (pin.index < protocol.max_challenge_outputs) {
+                b.outputs[pin.index] = n.cell;
+                have_out |= @as(u32, 1) << @intCast(pin.index);
+            },
+        }
+    }
+    b.n_in = @intCast(@ctz(~have_in));
+    b.n_out = @intCast(@ctz(~have_out));
+    return b;
 }
 
 /// Run the board's truth table against the circuit, filling `board.got`.
@@ -523,6 +594,32 @@ test "truth tables of the bigger challenges" {
     try testing.expectEqual(@as(u16, 1 << 13), dec4.table[13]);
     try testing.expectEqualStrings("D", outputName(dec4, 13));
     try testing.expectEqualStrings("S1", inputName(dec4, 2));
+}
+
+test "custom boards count their pins up to the first gap" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    const id = protocol.custom_challenge;
+    try f.frames.put(testing.allocator, 1, .{ .uid = 1, .kind = .board, .challenge = id, .anchor = .{ .x = 0, .y = 0 }, .size = .{ .x = 8, .y = 6 }, .name = protocol.makeName("HA").? });
+    var boards: std.ArrayList(Board) = .empty;
+    defer boards.deinit(testing.allocator);
+    try findBoards(testing.allocator, &f.tiles, &f.frames, &boards);
+    try testing.expectEqual(@as(usize, 1), boards.items.len); // no pins yet
+    try testing.expectEqual(@as(usize, 0), boards.items[0].inputCount());
+    try f.put(.{ .x = 0, .y = 1 }, pinTile(id, .input, 0));
+    try f.put(.{ .x = 0, .y = 3 }, pinTile(id, .input, 1));
+    try f.put(.{ .x = 7, .y = 2 }, pinTile(id, .output, 0));
+    try f.put(.{ .x = 7, .y = 4 }, pinTile(id, .output, 2)); // past a gap
+    try f.put(.{ .x = 3, .y = 3 }, pinTile(id, .input, 2)); // not on the border
+    try findBoards(testing.allocator, &f.tiles, &f.frames, &boards);
+    const b = boards.items[0];
+    try testing.expect(b.isCustom() and !b.solved());
+    try testing.expectEqual(@as(usize, 2), b.inputCount());
+    try testing.expectEqual(@as(usize, 1), b.outputCount());
+    const fr = b.frame();
+    try testing.expectEqualStrings("HA", fr.nameText());
+    try testing.expectEqualStrings("B", pinName(id, .input, 1));
+    try testing.expectEqualStrings("Z", pinName(id, .output, 1));
 }
 
 test "default pins of every challenge are on distinct cells" {

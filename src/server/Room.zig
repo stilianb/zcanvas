@@ -32,7 +32,9 @@ cursors_dirty: bool = false,
 tiles: std.AutoArrayHashMapUnmanaged(protocol.Node, protocol.Tile) = .empty,
 /// Explicit connections. Invariant: both ends of every link are occupied.
 links: std.AutoArrayHashMapUnmanaged(protocol.Link, void) = .empty,
-/// Frames (challenge boards, pasted components) by uid.
+/// Frames (challenge and custom boards, pasted components) by uid. Custom
+/// component frames carry their name, so the welcome snapshot is enough to
+/// draw them.
 frames: std.AutoArrayHashMapUnmanaged(u32, protocol.Frame) = .empty,
 next_user: u32 = 1,
 
@@ -240,10 +242,14 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
             const op = protocol.read(protocol.FrameOp, data[1..]) orelse return error.BadMessage;
             var f = op.frame;
             f._pad = .{ 0, 0 };
+            f._pad2 = .{ 0, 0 };
             switch (f.kind) {
                 .board, .module => {},
                 _ => return error.BadMessage,
             }
+            // Only custom components carry a name, and only characters the
+            // client font can draw.
+            if (!f.nameOk()) return error.BadMessage;
             if (f.size.x < 1 or f.size.y < 1 or f.size.x > protocol.max_frame_size or f.size.y > protocol.max_frame_size) return error.BadMessage;
             const changed = if (op.on != 0) blk: {
                 const gop = try room.frames.getOrPut(room.gpa, f.uid);

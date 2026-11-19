@@ -82,8 +82,8 @@ pub const TileKind = enum(u8) {
     /// (`part` = output index, `color` = challenge id).
     output = 5,
     /// A connection point on a pasted component: conducts like a wire, and
-    /// marks where the original challenge's pin was (`color` = challenge id,
-    /// `part` = pin index, `rot`: 0 = input, 1 = output).
+    /// marks where the original board's pin was (`color` = challenge id or
+    /// `custom_challenge`, `part` = pin index, `rot`: 0 = input, 1 = output).
     port = 6,
     _,
 };
@@ -115,20 +115,74 @@ pub const max_challenge_inputs = 6;
 pub const max_challenge_outputs = 16;
 
 /// A rectangle of cells drawn around a group of tiles:
-/// - `board`: a challenge's board (its pins are tiles on the border).
+/// - `board`: a challenge's board (its pins are tiles on the border), or a
+///   custom board where someone designs a component of their own.
 /// - `module`: a pasted component; moves and is deleted as one piece.
 pub const FrameKind = enum(u8) { board = 0, module = 1, _ };
+
+/// `Frame.challenge` (and the `color` of pins and ports) for a custom
+/// component: one a user designed, not tied to a challenge. Its name travels
+/// in `Frame.name`, so clients without the blueprint can still draw it; its
+/// pins and ports are labelled by index.
+pub const custom_challenge: u8 = 0xff;
+
+/// Longest custom component name.
+pub const max_name_len = 6;
+pub const Name = [max_name_len]u8;
+
+/// Whether `c` may appear in a component name (the client font has these).
+pub fn isNameChar(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-';
+}
+
+/// The name without its zero padding.
+pub fn nameSlice(n: *const Name) []const u8 {
+    return n[0 .. std.mem.indexOfScalar(u8, n, 0) orelse n.len];
+}
+
+/// A zero-padded name; null if `s` is too long or has a character the font
+/// lacks. The empty name is allowed (a custom board not named yet).
+pub fn makeName(s: []const u8) ?Name {
+    if (s.len > max_name_len) return null;
+    var n: Name = @splat(0);
+    for (s, 0..) |c, i| {
+        if (!isNameChar(c)) return null;
+        n[i] = c;
+    }
+    return n;
+}
+
+/// Whether `n` is a well-formed (possibly empty) zero-padded name.
+pub fn validName(n: *const Name) bool {
+    const s = nameSlice(n);
+    for (n[s.len..]) |c| if (c != 0) return false;
+    return makeName(s) != null;
+}
 
 pub const Frame = extern struct {
     /// Unique id, chosen by the creating client (user id in the high bits).
     uid: u32,
     kind: FrameKind,
-    /// Challenge index.
+    /// Challenge index, or `custom_challenge`.
     challenge: u8,
     _pad: [2]u8 = .{ 0, 0 },
     /// Top-left cell and size in cells.
     anchor: Cell,
     size: Cell,
+    /// Custom components only: the name (zero-padded, see `validName`).
+    /// All zeros for challenge frames.
+    name: Name = @splat(0),
+    _pad2: [2]u8 = .{ 0, 0 },
+
+    pub fn nameText(f: *const Frame) []const u8 {
+        return nameSlice(&f.name);
+    }
+
+    /// Whether the name fits the frame's challenge (see `name`).
+    pub fn nameOk(f: *const Frame) bool {
+        if (f.challenge != custom_challenge) return std.mem.allEqual(u8, &f.name, 0);
+        return validName(&f.name);
+    }
 };
 
 pub const max_frame_size = 64;
@@ -309,6 +363,27 @@ test "link between adjacent nodes is canonical" {
     try std.testing.expectEqual(@as(?Link, null), Link.between(a, .top(.{ .x = 4, .y = 5 })));
     // A link reached from either side is the same key.
     try std.testing.expectEqual(l, Link.across(right, .west, .top));
+}
+
+test "component names" {
+    try std.testing.expect(makeName("ADD-4") != null);
+    try std.testing.expect(makeName("") != null);
+    try std.testing.expect(makeName("TOOLONG") == null);
+    try std.testing.expect(makeName("add") == null);
+    try std.testing.expect(makeName("A B") == null);
+    var n = makeName("HA").?;
+    try std.testing.expectEqualStrings("HA", nameSlice(&n));
+    try std.testing.expect(validName(&n));
+    n[3] = 'X'; // a gap in the padding
+    try std.testing.expect(!validName(&n));
+    var f: Frame = .{ .uid = 1, .kind = .module, .challenge = 2, .anchor = .{ .x = 0, .y = 0 }, .size = .{ .x = 3, .y = 3 } };
+    try std.testing.expect(f.nameOk());
+    f.name = makeName("HA").?;
+    try std.testing.expect(!f.nameOk()); // challenge frames carry no name
+    f.challenge = custom_challenge;
+    try std.testing.expect(f.nameOk());
+    try std.testing.expectEqualStrings("HA", f.nameText());
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Frame));
 }
 
 test "readSlice iterates entries" {
