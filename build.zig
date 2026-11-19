@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
 
     // ---- tests (native) ----
     const test_step = b.step("test", "Run tests");
-    for ([_][]const u8{ "src/shared/root.zig", "src/client/Camera.zig", "src/client/grid.zig", "src/client/gpu.zig", "src/client/circuit.zig", "src/client/gate.zig", "src/client/challenge.zig", "src/client/selection.zig", "src/client/blueprint.zig", "src/client/frame.zig" }) |path| {
+    for ([_][]const u8{ "src/shared/root.zig", "src/client/Camera.zig", "src/client/grid.zig", "src/client/gpu.zig", "src/client/circuit.zig", "src/client/gate.zig", "src/client/challenge.zig", "src/client/selection.zig", "src/client/blueprint.zig", "src/client/frame.zig", "src/client/playback.zig" }) |path| {
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = target,

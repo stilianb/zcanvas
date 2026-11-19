@@ -5,7 +5,9 @@
 //!   it if it's the one already up. The active row has a close button that
 //!   removes the board.
 //!   Once a challenge has a saved component, its active row also has a SAVE
-//!   button, live only while the board passes with a changed circuit.
+//!   button, live only when the board's last PLAY run passed, the circuit
+//!   is unchanged since, and it differs from what's saved (see
+//!   `Editor.passedLastRun`). The row's score is from that last run too.
 //! - Components (top left): a copy of your passing circuit for each solved
 //!   challenge. Drag one onto the canvas (or click) to paste it. EDIT opens
 //!   it on its challenge board to change it (then SAVE).
@@ -198,9 +200,11 @@ pub fn draw(ed: *const Editor, b: *gpu.Batch) void {
         const board = ed.boardFor(id);
         var right: []const u8 = "";
         var right_color = theme.subtext;
-        if (board != null and !board.?.solved()) {
-            right = std.fmt.bufPrint(&buf, "{d}/{d}", .{ board.?.passed(), challenge.combos(&ch) }) catch "";
-        } else if (ed.blueprints[i] != null or board != null) {
+        // Score of the last PLAY run of the circuit as it is (none until run).
+        const score = if (board) |bd| ed.lastRunScore(bd) else null;
+        if (score != null and score.? < challenge.combos(&ch)) {
+            right = std.fmt.bufPrint(&buf, "{d}/{d}", .{ score.?, challenge.combos(&ch) }) catch "";
+        } else if (ed.blueprints[i] != null or score != null) {
             right = &.{font.check};
             right_color = theme.toggle_on;
         }
