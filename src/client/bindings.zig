@@ -27,6 +27,9 @@ pub const Action = union(enum) {
     duplicate,
     /// Cancel a pending paste, or else clear the selection.
     cancel,
+    /// PLAY / STOP the active board's test; true = skip to the end (run
+    /// every remaining row at once).
+    play: bool,
     zoom_in,
     zoom_out,
     zoom_reset,
@@ -66,6 +69,8 @@ pub const keys = [_]KeyBinding{
     .{ .key = "+", .ctrl = true, .shift = true, .action = .zoom_in },
     .{ .key = "-", .ctrl = true, .action = .zoom_out },
     .{ .key = "0", .ctrl = true, .action = .zoom_reset },
+    .{ .key = "p", .action = .{ .play = false } },
+    .{ .key = "p", .shift = true, .action = .{ .play = true } },
     .{ .key = "Home", .action = .home },
     .{ .key = "Delete", .action = .delete },
     .{ .key = "Backspace", .action = .delete },

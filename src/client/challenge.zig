@@ -5,11 +5,14 @@
 //! canvas: input pins down its left edge and output pins down its right
 //! edge. The player wires NAND gates between them.
 //!
-//! The board is checked live: whenever the circuit changes, every input
-//! combination is applied in turn and the outputs are compared with the
-//! table. During a check, every other power source (toggles, other boards'
-//! inputs) is switched off, so a solution has to be built from the board's
-//! inputs and NAND gates alone.
+//! The board is checked when the player presses PLAY (see playback.zig):
+//! each input combination is applied in turn and the outputs are compared
+//! with the table. `evalCombo` evaluates one combination (also giving the
+//! circuit's state for it, to draw); `check` runs them all. During a check,
+//! every other power source (toggles, other boards' inputs) is switched
+//! off, so a solution has to be built from the board's inputs and NAND
+//! gates alone. `fingerprint` hashes what a check depends on, so results
+//! can be dropped as soon as the circuit changes.
 //!
 //! A board is a frame (see frame.zig: position and size, synced by the
 //! server) plus pin tiles on its border. Each pin's tile records the
@@ -22,6 +25,7 @@ const std = @import("std");
 const protocol = @import("shared").protocol;
 const circuit = @import("circuit.zig");
 const frame_mod = @import("frame.zig");
+const gate = @import("gate.zig");
 
 const Cell = protocol.Cell;
 const Node = protocol.Node;
@@ -298,15 +302,8 @@ pub fn findBoards(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, frames: *
 /// Tile states are changed temporarily and restored before returning.
 pub fn check(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *Board) !void {
     const c = board.challenge();
-    const saved = try gpa.dupe(Tile, tiles.values());
-    defer {
-        @memcpy(tiles.values(), saved);
-        gpa.free(saved);
-    }
-    // Only this board's inputs may supply power.
-    for (tiles.values()) |*t| if (t.kind == .toggle or t.kind == .input) {
-        t.on = 0;
-    };
+    const saved = try forceSources(gpa, tiles);
+    defer restore(gpa, tiles, saved);
 
     var gates: circuit.GateStates = .empty;
     defer gates.deinit(gpa);
@@ -314,24 +311,103 @@ pub fn check(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circui
     defer powered.deinit(gpa);
 
     for (0..combos(c)) |combo| {
-        for (0..c.inputs) |i| {
-            tiles.getPtr(.top(board.pinCell(.input, i))).?.on = @intFromBool(inputOn(c, combo, i));
-        }
-        // Fresh gate states: a combinational answer mustn't depend on history.
-        gates.clearRetainingCapacity();
-        try circuit.computePowered(gpa, tiles, links, &gates, &powered);
-        var bits: u16 = 0;
-        for (0..c.outputs) |j| {
-            if (powered.contains(.top(board.pinCell(.output, j)))) bits |= @as(u16, 1) << @intCast(j);
-        }
-        board.got[combo] = bits;
+        board.got[combo] = try evalForced(gpa, tiles, links, board, combo, &gates, &powered);
     }
+}
+
+/// Evaluate one input combination the way `check` does, returning the
+/// output bits. Also leaves the circuit's state for that combination in
+/// `gates` and `powered` (for drawing it). Tile states are changed
+/// temporarily and restored before returning.
+pub fn evalCombo(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered) !u16 {
+    const saved = try forceSources(gpa, tiles);
+    defer restore(gpa, tiles, saved);
+    return evalForced(gpa, tiles, links, board, combo, gates, powered);
+}
+
+/// Whether a toggle or input tile is on while `combo` of `board` is
+/// evaluated: only the board's own inputs are, as the combo says.
+pub fn sourceOnDuring(board: *const Board, combo: usize, t: Tile) bool {
+    const pin = pinOf(t) orelse return false;
+    const c = board.challenge();
+    if (pin.kind != .input or pin.id != board.id or pin.index >= c.inputs) return false;
+    return inputOn(c, combo, pin.index);
+}
+
+/// Switch every power source (toggles, inputs) off. Returns the tile
+/// states to put back with `restore`.
+fn forceSources(gpa: std.mem.Allocator, tiles: *circuit.Tiles) ![]Tile {
+    const saved = try gpa.dupe(Tile, tiles.values());
+    for (tiles.values()) |*t| if (t.kind == .toggle or t.kind == .input) {
+        t.on = 0;
+    };
+    return saved;
+}
+
+fn restore(gpa: std.mem.Allocator, tiles: *circuit.Tiles, saved: []Tile) void {
+    @memcpy(tiles.values(), saved);
+    gpa.free(saved);
+}
+
+/// One combination, with every other source already off.
+fn evalForced(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered) !u16 {
+    const c = board.challenge();
+    for (0..c.inputs) |i| {
+        tiles.getPtr(.top(board.pinCell(.input, i))).?.on = @intFromBool(inputOn(c, combo, i));
+    }
+    // Fresh gate states: a combinational answer mustn't depend on history.
+    gates.clearRetainingCapacity();
+    try circuit.computePowered(gpa, tiles, links, gates, powered);
+    var bits: u16 = 0;
+    for (0..c.outputs) |j| {
+        if (powered.contains(.top(board.pinCell(.output, j)))) bits |= @as(u16, 1) << @intCast(j);
+    }
+    return bits;
+}
+
+/// A hash of everything the board's test result depends on: its frame, and
+/// every tile and link connected to its pins (through wires, ports, links
+/// and gates), ignoring toggle and input on/off states (the test sets
+/// those). Edits elsewhere on the canvas don't change it; any edit to the
+/// board's circuit does (barring a hash collision).
+pub fn fingerprint(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, links: *const circuit.Links, board: *const Board) !u64 {
+    // Order-independent: a sum of per-item hashes.
+    var sum: u64 = std.hash.Wyhash.hash(1, std.mem.asBytes(&board.frame()));
+    var seen: std.AutoArrayHashMapUnmanaged(Node, void) = .empty;
+    defer seen.deinit(gpa);
+    const c = board.challenge();
+    for (0..c.inputs) |i| try seen.put(gpa, .top(board.pinCell(.input, i)), {});
+    for (0..c.outputs) |j| try seen.put(gpa, .top(board.pinCell(.output, j)), {});
+    // `seen` doubles as the BFS queue: index `i` is the next node to visit.
+    var i: usize = 0;
+    while (i < seen.count()) : (i += 1) {
+        const n = seen.keys()[i];
+        var t = tiles.get(n) orelse continue;
+        if (t.kind == .toggle or t.kind == .input) t.on = 0;
+        var h: std.hash.Wyhash = .init(2);
+        h.update(std.mem.asBytes(&n));
+        h.update(std.mem.asBytes(&t));
+        sum +%= h.final();
+        for (protocol.Link.aroundNode(n)) |l| {
+            if (!links.contains(l)) continue;
+            // Each link is counted from both of its ends, consistently.
+            sum +%= std.hash.Wyhash.hash(3, std.mem.asBytes(&l));
+            const e = l.ends();
+            try seen.put(gpa, if (std.meta.eql(e[0], n)) e[1] else e[0], {});
+        }
+        if (t.kind == .nand and n.layer == .top) {
+            // A gate joins its pins: the rest of the gate comes along.
+            const rot = gate.rotOf(t);
+            const anchor = gate.anchorOf(n.cell, t.part, rot);
+            for (0..gate.parts) |p| try seen.put(gpa, .top(gate.partCell(anchor, @intCast(p), rot)), {});
+        }
+    }
+    return sum;
 }
 
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const gate = @import("gate.zig");
 
 const Fixture = struct {
     tiles: circuit.Tiles = .empty,
@@ -535,4 +611,98 @@ test "default pins of every challenge are on distinct cells" {
             try testing.expect(!gop.found_existing);
         }
     }
+}
+
+/// The NOT solution from the test above, on a board at the origin.
+fn notCircuit(f: *Fixture) !void {
+    const a: Cell = .{ .x = 0, .y = 0 };
+    try f.board(a, 0);
+    const c = get(0).?;
+    const g: Cell = .{ .x = 5, .y = 5 };
+    try f.nand(g);
+    try f.line(defaultPinCell(a, c, .input, 0), .{ .x = 4, .y = 6 });
+    try f.path(&.{ .{ .x = 4, .y = 6 }, .{ .x = 4, .y = 5 }, gate.pinCell(g, .in1, 0) });
+    try f.path(&.{ .{ .x = 4, .y = 6 }, .{ .x = 4, .y = 7 }, gate.pinCell(g, .in2, 0) });
+    try f.line(gate.pinCell(g, .out, 0), defaultPinCell(a, c, .output, 0));
+}
+
+test "evalCombo gives one row's outputs and the powered set to draw it" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    try notCircuit(&f);
+    // A live toggle elsewhere must not leak into the evaluation.
+    try f.put(.{ .x = 2, .y = 2 }, .{ .kind = .toggle, .on = 1 });
+    var boards: std.ArrayList(Board) = .empty;
+    defer boards.deinit(testing.allocator);
+    try findBoards(testing.allocator, &f.tiles, &f.frames, &boards);
+    const b = &boards.items[0];
+    var gates: circuit.GateStates = .empty;
+    defer gates.deinit(testing.allocator);
+    var powered: circuit.Powered = .empty;
+    defer powered.deinit(testing.allocator);
+
+    // A = 0: the input wire is dead, the gate outputs 1, Y is lit.
+    try testing.expectEqual(@as(u16, 1), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 0, &gates, &powered));
+    try testing.expect(!powered.contains(.top(.{ .x = 2, .y = 6 })));
+    try testing.expect(powered.contains(.top(.{ .x = 12, .y = 6 })));
+    try testing.expectEqual(true, gates.get(.{ .x = 5, .y = 5 }).?);
+    // A = 1: the input wire is live, the gate outputs 0, Y is dark.
+    try testing.expectEqual(@as(u16, 0), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 1, &gates, &powered));
+    try testing.expect(powered.contains(.top(.{ .x = 2, .y = 6 })));
+    try testing.expect(!powered.contains(.top(.{ .x = 12, .y = 6 })));
+    try testing.expectEqual(false, gates.get(.{ .x = 5, .y = 5 }).?);
+    try testing.expect(!powered.contains(.top(.{ .x = 2, .y = 2 })));
+    // Tiles are left as they were: the input pin off, the toggle on.
+    try testing.expectEqual(@as(u8, 0), f.tiles.get(.top(.{ .x = 0, .y = 6 })).?.on);
+    try testing.expectEqual(@as(u8, 1), f.tiles.get(.top(.{ .x = 2, .y = 2 })).?.on);
+    // Same answers as the full check.
+    var full = b.*;
+    try check(testing.allocator, &f.tiles, &f.links, &full);
+    try testing.expectEqualSlices(u16, &.{ 1, 0 }, full.got[0..2]);
+    // What a row shows on the pins.
+    try testing.expect(sourceOnDuring(b, 1, pinTile(0, .input, 0)));
+    try testing.expect(!sourceOnDuring(b, 0, pinTile(0, .input, 0)));
+    try testing.expect(!sourceOnDuring(b, 1, .{ .kind = .toggle, .on = 1 }));
+}
+
+test "fingerprint changes with the board's circuit, not with unrelated edits" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    try notCircuit(&f);
+    var boards: std.ArrayList(Board) = .empty;
+    defer boards.deinit(testing.allocator);
+    try findBoards(testing.allocator, &f.tiles, &f.frames, &boards);
+    const b = &boards.items[0];
+    const gpa = testing.allocator;
+    const base = try fingerprint(gpa, &f.tiles, &f.links, b);
+
+    // Flipping the input pin, or a wire somewhere else, doesn't count.
+    f.tiles.getPtr(.top(.{ .x = 0, .y = 6 })).?.on = 1;
+    try f.line(.{ .x = 30, .y = 30 }, .{ .x = 34, .y = 30 });
+    try testing.expectEqual(base, try fingerprint(gpa, &f.tiles, &f.links, b));
+
+    // A wire hung off the circuit (behind the gate) does.
+    try f.path(&.{ .{ .x = 9, .y = 6 }, .{ .x = 9, .y = 7 } });
+    const longer = try fingerprint(gpa, &f.tiles, &f.links, b);
+    try testing.expect(longer != base);
+
+    // Removing it again restores the original.
+    _ = f.links.swapRemove(protocol.Link.between(.top(.{ .x = 9, .y = 6 }), .top(.{ .x = 9, .y = 7 })).?);
+    _ = f.tiles.swapRemove(.top(.{ .x = 9, .y = 7 }));
+    try testing.expectEqual(base, try fingerprint(gpa, &f.tiles, &f.links, b));
+
+    // Unlinking a wire, or rotating the gate's tiles, does.
+    const l = protocol.Link.between(.top(.{ .x = 2, .y = 6 }), .top(.{ .x = 3, .y = 6 })).?;
+    _ = f.links.swapRemove(l);
+    try testing.expect(base != try fingerprint(gpa, &f.tiles, &f.links, b));
+    try f.links.put(gpa, l, {});
+    try testing.expectEqual(base, try fingerprint(gpa, &f.tiles, &f.links, b));
+    f.tiles.getPtr(.top(.{ .x = 6, .y = 6 })).?.rot = 1; // gate center
+    try testing.expect(base != try fingerprint(gpa, &f.tiles, &f.links, b));
+    f.tiles.getPtr(.top(.{ .x = 6, .y = 6 })).?.rot = 0;
+
+    // So does resizing the board.
+    var moved = b.*;
+    moved.size.x += 1;
+    try testing.expect(base != try fingerprint(gpa, &f.tiles, &f.links, &moved));
 }

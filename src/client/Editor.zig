@@ -1,5 +1,13 @@
 //! Client-side state: camera, our cursor, remote cursors, input routing to
 //! tools, and preparation of GPU data for each frame.
+//!
+//! Challenge boards are tested by PLAY (see playback.zig), not on every
+//! edit: `run` steps through the active board's truth table, and while it
+//! plays the board is drawn from `run_powered` / `run_gates` (that row's
+//! circuit state, computed locally) instead of the live `powered` /
+//! `gate_states`. Nothing is sent to the server for it, so other users keep
+//! seeing the real pins. Any edit to the board's circuit drops the results;
+//! `passedLastRun` is the one predicate save gating goes through.
 const std = @import("std");
 const protocol = @import("shared").protocol;
 
@@ -9,6 +17,7 @@ const grid = @import("grid.zig");
 const circuit = @import("circuit.zig");
 const gate = @import("gate.zig");
 const challenge = @import("challenge.zig");
+const playback = @import("playback.zig");
 const selection = @import("selection.zig");
 const blueprint = @import("blueprint.zig");
 const clipboard = @import("clipboard.zig");
@@ -70,9 +79,17 @@ powered: circuit.Powered = .empty,
 /// Gate outputs, kept between evaluations so latches hold state.
 gate_states: circuit.GateStates = .empty,
 power_dirty: bool = true,
-/// Challenge boards on the canvas and their latest test results
-/// (recomputed together with `powered`).
+/// Challenge boards on the canvas (recomputed together with `powered`).
 boards: std.ArrayList(challenge.Board) = .empty,
+/// The PLAY run of the active board (`boards.items[0]`) and its results.
+run: playback.Run = .{},
+/// Fingerprint of the active board's circuit (see challenge.fingerprint)
+/// as of the last recompute.
+board_fingerprint: u64 = 0,
+/// The circuit's state for the row on show while `run` plays (drawn
+/// instead of `powered` / `gate_states`).
+run_powered: circuit.Powered = .empty,
+run_gates: circuit.GateStates = .empty,
 /// What's selected with the pointer tool (see selection.zig).
 selected: selection.Selection = .{},
 /// What Ctrl/Cmd+C copied (see clipboard.zig): cells relative to its
@@ -211,7 +228,7 @@ pub fn setFrame(ed: *Editor, f: frame_mod.Frame, on: bool) void {
 
 /// Save the board (size, pins, circuit) as that challenge's component.
 fn store(ed: *Editor, board: *const challenge.Board) void {
-    if (!board.solved()) return;
+    if (!ed.passedLastRun(board)) return;
     const bp = blueprint.capture(ed.gpa, &ed.tiles, &ed.links, &ed.frames, board) catch return;
     const bytes = bp.encode(ed.gpa) catch {
         var tmp = bp;
@@ -248,7 +265,7 @@ fn updateSaveState(ed: *Editor) void {
         return;
     }
     const board = &ed.boards.items[0];
-    if (!board.solved()) {
+    if (!ed.passedLastRun(board)) {
         ed.save_state = .failing;
     } else if (ed.blueprints[board.id] == null) {
         ed.store(board);
@@ -256,6 +273,72 @@ fn updateSaveState(ed: *Editor) void {
     } else {
         ed.save_state = if (ed.matchesSaved(board)) .saved else .unsaved;
     }
+}
+
+/// Whether `board` passed its last PLAY run and is unchanged since: every
+/// row of a completed run passed, for this board and circuit. Saving is
+/// gated on this alone.
+pub fn passedLastRun(ed: *const Editor, board: *const challenge.Board) bool {
+    return ed.isActive(board) and ed.run.passed() and ed.run.isFor(board.uid, ed.board_fingerprint);
+}
+
+/// Rows that passed in `board`'s last completed run (null: no completed
+/// run of the circuit as it is).
+pub fn lastRunScore(ed: *const Editor, board: *const challenge.Board) ?usize {
+    if (!ed.isActive(board) or ed.run.state != .done or !ed.run.isFor(board.uid, ed.board_fingerprint)) return null;
+    return ed.run.passedRows();
+}
+
+/// Whether `board` is the one that's up (the only one PLAY runs on).
+fn isActive(ed: *const Editor, board: *const challenge.Board) bool {
+    return ed.boards.items.len > 0 and ed.boards.items[0].uid == board.uid;
+}
+
+/// PLAY / STOP on the active board: start a run, or stop the one playing
+/// (dropping its results). With `instant`, every remaining row runs at once
+/// (skip to the end).
+pub fn togglePlay(ed: *Editor, instant: bool) void {
+    ed.refreshPower(); // boards and fingerprint as of now
+    if (ed.run.running() and !instant) {
+        ed.run.clear();
+    } else if (ed.boards.items.len > 0) {
+        const board = &ed.boards.items[0];
+        if (!ed.run.running()) ed.run.start(board.uid, ed.board_fingerprint, board.challenge().table);
+        if (instant) ed.run.finish(ed, rowBits);
+    }
+    ed.updateSaveState();
+    ed.rebuild();
+}
+
+/// Evaluate row `k` of the active board into `run_powered` / `run_gates`.
+fn rowBits(ed: *Editor, k: usize) u16 {
+    return challenge.evalCombo(ed.gpa, &ed.tiles, &ed.links, &ed.boards.items[0], k, &ed.run_gates, &ed.run_powered) catch 0;
+}
+
+/// Advance a PLAY run. Rebuilds only when the row on show changes.
+fn updateRun(ed: *Editor) void {
+    if (!ed.run.running()) return;
+    ed.refreshPower(); // an edit since last frame stops the run first
+    switch (ed.run.tick(ed.now)) {
+        .none => {},
+        .show_row => {
+            if (ed.boards.items.len == 0) {
+                ed.run.clear();
+            } else {
+                ed.run.record(ed.rowBits(ed.run.row));
+            }
+            ed.rebuild();
+        },
+        .finished => {
+            ed.updateSaveState();
+            ed.rebuild();
+        },
+    }
+}
+
+/// Whether the board is drawn from the PLAY run, not the live circuit.
+fn showingRun(ed: *const Editor) bool {
+    return ed.run.current() != null and ed.boards.items.len > 0;
 }
 
 /// SAVE: keep the board that's up, if it passes.
@@ -1034,6 +1117,7 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
                 },
                 .close_challenge => ed.removeBoards(),
                 .save_challenge => ed.saveActive(),
+                .play => ed.togglePlay(mods.shift),
                 .edit_component => |id| _ = ed.openComponent(id),
                 .panel => {},
             }
@@ -1188,6 +1272,7 @@ fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
             ed.selected.clear();
             ed.rebuild();
         },
+        .play => |instant| if (!k.repeat) ed.togglePlay(instant),
         .zoom_in => ed.camera.zoomSmooth(cx, cy, 1.25),
         .zoom_out => ed.camera.zoomSmooth(cx, cy, 0.8),
         .zoom_reset => ed.camera.zoomTo(cx, cy, 1),
@@ -1230,6 +1315,7 @@ pub fn frame(ed: *Editor, now: f64) FrameResult {
     ed.flush();
     ed.updateHover();
     ed.updateStatus();
+    ed.updateRun();
 
     var result: FrameResult = .{};
     if (ed.batch_dirty) {
@@ -1299,6 +1385,25 @@ fn updateStatus(ed: *Editor) void {
     ed.rebuild();
 }
 
+/// After tiles, links or frames changed: recompute power and find the
+/// boards. No live checking: an edit to the active board's circuit (or a
+/// different board) only drops the results of its last PLAY run.
+fn refreshPower(ed: *Editor) void {
+    if (!ed.power_dirty) return;
+    ed.power_dirty = false;
+    circuit.computePowered(ed.gpa, &ed.tiles, &ed.links, &ed.gate_states, &ed.powered) catch {};
+    challenge.findBoards(ed.gpa, &ed.tiles, &ed.frames, &ed.boards) catch {};
+    if (ed.boards.items.len > 0) {
+        const board = &ed.boards.items[0];
+        // On failure, a value no run has: drop the results to be safe.
+        ed.board_fingerprint = challenge.fingerprint(ed.gpa, &ed.tiles, &ed.links, board) catch ed.board_fingerprint +% 1;
+        if (ed.run.sync(board.uid, ed.board_fingerprint)) ed.rebuild();
+    } else {
+        if (ed.run.sync(null, 0)) ed.rebuild();
+    }
+    ed.updateSaveState();
+}
+
 fn buildBatch(ed: *Editor) void {
     const b = &ed.batch;
     b.clear();
@@ -1308,13 +1413,10 @@ fn buildBatch(ed: *Editor) void {
     // Tiles (world-sized, under everything else). A tile's shape depends on
     // its links, which also shape the cell on the other end: rebuilding the
     // whole list keeps that trivially correct.
-    if (ed.power_dirty) {
-        circuit.computePowered(ed.gpa, &ed.tiles, &ed.links, &ed.gate_states, &ed.powered) catch {};
-        challenge.findBoards(ed.gpa, &ed.tiles, &ed.frames, &ed.boards) catch {};
-        for (ed.boards.items) |*board| challenge.check(ed.gpa, &ed.tiles, &ed.links, board) catch {};
-        ed.updateSaveState();
-        ed.power_dirty = false;
-    }
+    ed.refreshPower();
+    const run_view = ed.showingRun();
+    const powered = if (run_view) &ed.run_powered else &ed.powered;
+    const gate_states = if (run_view) &ed.run_gates else &ed.gate_states;
     // Frames behind tiles. A board whose pins aren't all on its border still
     // shows (so it can be fixed or closed).
     for (ed.frames.values()) |f| switch (f.kind) {
@@ -1324,22 +1426,22 @@ fn buildBatch(ed: *Editor) void {
     };
     // Under-layer wires first, so top tiles draw over them.
     inline for (.{ grid.Layer.under, grid.Layer.top }) |layer| {
-        for (ed.tiles.keys(), ed.tiles.values()) |n, tile| {
+        for (ed.tiles.keys(), ed.tiles.values()) |n, live| {
             if (n.layer != layer) continue;
+            var tile = live;
+            // During PLAY, pins and toggles show the row on show (locally).
+            if (run_view and (tile.kind == .toggle or tile.kind == .input)) {
+                tile.on = @intFromBool(challenge.sourceOnDuring(&ed.boards.items[0], ed.run.row, tile));
+            }
             if (tile.kind == .nand) {
                 // One sprite for the whole gate, emitted from its anchor.
                 if (tile.part == 0) {
                     const rot = gate.rotOf(tile);
                     const anchor = gate.anchorOf(n.cell, 0, rot);
-                    const pin_on = struct {
-                        fn f(e: *const Editor, a: grid.Cell, pin: gate.Pin, r: gate.Rot) bool {
-                            return e.powered.contains(.top(gate.pinCell(a, pin, r)));
-                        }
-                    }.f;
                     var bits: u32 = 0;
-                    if (pin_on(ed, anchor, .in1, rot)) bits |= 1;
-                    if (pin_on(ed, anchor, .in2, rot)) bits |= 2;
-                    if (ed.gate_states.get(anchor) orelse true) bits |= 4;
+                    if (powered.contains(.top(gate.pinCell(anchor, .in1, rot)))) bits |= 1;
+                    if (powered.contains(.top(gate.pinCell(anchor, .in2, rot)))) bits |= 2;
+                    if (gate_states.get(anchor) orelse true) bits |= 4;
                     drawGate(b, anchor, bits, rot, theme.gate, 1);
                 }
                 continue;
@@ -1349,11 +1451,11 @@ fn buildBatch(ed: *Editor) void {
                     return e.links.contains(l);
                 }
             }.has);
-            drawTile(b, grid.origin(n.cell), grid.size, tile, layer, sides, ed.powered.contains(n), 1);
+            drawTile(b, grid.origin(n.cell), grid.size, tile, layer, sides, powered.contains(n), 1);
         }
     }
 
-    for (ed.boards.items) |*board| drawBoardResults(b, board);
+    for (ed.boards.items) |*board| ed.drawBoardResults(b, board);
     for (ed.frames.values()) |f| if (f.kind == .board) drawResizeHandle(b, f, d);
 
     // Tool overlay (placement previews) above wires, below cursors and UI;
@@ -1509,16 +1611,51 @@ pub fn drawBoardTitle(b: *gpu.Batch, anchor: grid.Cell, id: u8, status: []const 
     b.textWorld(.{ x, y }, board_text, status, withAlpha(status_color, alpha));
 }
 
-/// The truth table, right of the board: one row per input combination,
-/// green when the circuit produces the expected outputs, red when not.
-fn drawBoardResults(b: *gpu.Batch, board: *const challenge.Board) void {
+/// The PLAY / STOP button above a board's top-right corner: x, y, w, h in
+/// world units. Kept clear of the title and its status.
+pub fn playButton(board: *const challenge.Board) [4]f32 {
+    const o = grid.origin(board.anchor);
+    const w = font.width("PLAY", board_text) + 4 * board_text;
+    const h = font.rows * board_text + 4 * board_text;
+    const right = o[0] + @as(f32, @floatFromInt(board.size.x)) * grid.size;
+    // Name, gap, and the longest status ("RUN 64/64").
+    const title_end = o[0] + font.width(board.challenge().name, board_text) + 3 * font.advance * board_text + font.width("RUN 64/64", board_text) + 2 * board_text;
+    return .{ @max(right - w, title_end), o[1] - h - 2, w, h };
+}
+
+fn drawPlayButton(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Board) void {
+    const r = playButton(board);
+    const hovered = std.meta.eql(ed.toolbar_hover, @as(?UiHit, .play));
+    const playing = ed.run.running();
+    const bg = if (hovered) theme.accent else theme.surface1;
+    b.rectWorld(.{ r[0], r[1] }, .{ r[2], r[3] }, 2 * board_text, bg);
+    const label = if (playing) "STOP" else "PLAY";
+    const fg = if (hovered) theme.crust else if (playing) theme.red else theme.text;
+    b.textWorld(.{ r[0] + 2 * board_text, r[1] + 2 * board_text }, board_text, label, fg);
+}
+
+/// The truth table, right of the board: one row per input combination.
+/// Until PLAY runs, rows are neutral (not run). During a run the row on
+/// show is highlighted, and rows turn green or red as they're evaluated.
+fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Board) void {
     const c = board.challenge();
+    const total = challenge.combos(c);
+    // Results only count for the active board's circuit as it is.
+    const have = ed.isActive(board) and ed.run.isFor(board.uid, ed.board_fingerprint);
+    const run: playback.Run = if (have) ed.run else .{};
+    const current = run.current();
+
     var buf: [32]u8 = undefined;
-    const status = if (board.solved())
-        "PASS"
-    else
-        std.fmt.bufPrint(&buf, "{d}/{d}", .{ board.passed(), challenge.combos(c) }) catch "";
-    drawBoardTitle(b, board.anchor, board.id, status, if (board.solved()) theme.toggle_on else theme.subtext, 1);
+    const status: []const u8, const status_color: u32 = switch (run.state) {
+        .not_run => .{ "NOT RUN", theme.overlay0 },
+        .running => .{ std.fmt.bufPrint(&buf, "RUN {d}/{d}", .{ run.row + 1, total }) catch "", theme.accent },
+        .done => if (run.passed())
+            .{ "PASS", theme.toggle_on }
+        else
+            .{ std.fmt.bufPrint(&buf, "{d}/{d}", .{ run.passedRows(), total }) catch "", theme.red },
+    };
+    drawBoardTitle(b, board.anchor, board.id, status, status_color, 1);
+    if (ed.isActive(board)) ed.drawPlayButton(b, board);
 
     const o = grid.origin(.{ .x = board.anchor.x + board.size.x, .y = board.anchor.y });
     const x = o[0] + grid.size;
@@ -1547,24 +1684,26 @@ fn drawBoardResults(b: *gpu.Batch, board: *const challenge.Board) void {
     }
     y += line + 4;
 
-    // Up to 16 rows show in full; bigger tables list only failing rows.
-    const total = challenge.combos(c);
+    // Up to 16 rows show in full. Bigger tables list only the row on show
+    // and the failing rows so far.
     const all_rows = total <= 16;
     const max_listed = 12;
     var listed: usize = 0;
     var failing: usize = 0;
     for (0..total) |k| {
-        const ok = board.rowOk(k);
-        if (!ok) failing += 1;
-        if (!all_rows and (ok or listed >= max_listed)) continue;
+        const evaluated = run.rowEvaluated(k);
+        const ok = run.rowOk(k);
+        const on_show = current == k;
+        if (evaluated and !ok) failing += 1;
+        if (!all_rows and !on_show and (!evaluated or ok or listed >= max_listed)) continue;
         w = .fixed(&row);
         if (compact) {
             for (0..c.inputs) |i| w.print("{d}", .{@intFromBool(challenge.inputOn(c, k, i))}) catch {};
             w.writeAll(" > ") catch {};
             for (0..c.outputs) |j| w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
-            if (!ok) {
+            if (evaluated and !ok) {
                 w.writeAll("  GOT ") catch {};
-                for (0..c.outputs) |j| w.print("{d}", .{(board.got[k] >> @intCast(j)) & 1}) catch {};
+                for (0..c.outputs) |j| w.print("{d}", .{(run.got[k] >> @intCast(j)) & 1}) catch {};
             }
         } else {
             for (0..c.inputs) |i| {
@@ -1577,20 +1716,35 @@ fn drawBoardResults(b: *gpu.Batch, board: *const challenge.Board) void {
                 w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
             }
         }
-        b.textWorld(.{ x, y }, board_text, w.buffered(), if (ok) theme.toggle_on else theme.red);
+        const text = w.buffered();
+        if (on_show) {
+            const pad = board_text;
+            b.rectWorld(.{ x - pad, y - pad }, .{ font.width(text, board_text) + 2 * pad, font.rows * board_text + 2 * pad }, pad, theme.surface1);
+        }
+        const color = if (!evaluated) theme.overlay0 else if (ok) theme.toggle_on else theme.red;
+        b.textWorld(.{ x, y }, board_text, text, color);
         y += line;
         listed += 1;
     }
     if (!all_rows) {
         w = .fixed(&row);
-        if (failing == 0) {
-            w.print("ALL {d} ROWS PASS", .{total}) catch {};
-        } else if (failing > listed) {
-            w.print("+{d} MORE FAILING", .{failing - listed}) catch {};
-        } else {
-            w.print("{d} OF {d} ROWS FAIL", .{ failing, total }) catch {};
+        var color = theme.subtext;
+        switch (run.state) {
+            .not_run => {
+                w.print("{d} ROWS NOT RUN", .{total}) catch {};
+                color = theme.overlay0;
+            },
+            .running => w.print("ROW {d} OF {d}", .{ run.row + 1, total }) catch {},
+            .done => if (failing == 0) {
+                w.print("ALL {d} ROWS PASS", .{total}) catch {};
+                color = theme.toggle_on;
+            } else if (failing > max_listed) {
+                w.print("+{d} MORE FAILING", .{failing - max_listed}) catch {};
+            } else {
+                w.print("{d} OF {d} ROWS FAIL", .{ failing, total }) catch {};
+            },
         }
-        b.textWorld(.{ x, y }, board_text, w.buffered(), if (failing == 0) theme.toggle_on else theme.subtext);
+        b.textWorld(.{ x, y }, board_text, w.buffered(), color);
     }
 }
 
@@ -1647,6 +1801,8 @@ pub const UiHit = union(enum) {
     close_challenge,
     /// The save button on the active challenge's row.
     save_challenge,
+    /// PLAY / STOP above the active board (in world space).
+    play,
     /// The edit button on a component's row (challenge id).
     edit_component: u8,
     /// Toolbar button (index into `bindings.toolbar`).
@@ -1721,7 +1877,13 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
             return .panel;
         }
     }
-    return panels.hit(ed, sx, sy);
+    if (panels.hit(ed, sx, sy)) |h| return h;
+    if (ed.boards.items.len > 0) {
+        const r = playButton(&ed.boards.items[0]);
+        const w = ed.camera.toWorld(sx, sy);
+        if (inRect(w[0], w[1], r[0], r[1], r[2], r[3])) return .play;
+    }
+    return null;
 }
 
 fn drawPanel(b: *gpu.Batch, x: f32, y: f32, w: f32, h: f32, d: f32) void {
