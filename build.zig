@@ -1,0 +1,64 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Code shared by server and client (wire protocol).
+    const shared_src = b.path("src/shared/root.zig");
+
+    // ---- client: Zig -> WASM, embedded into the server binary ----
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const client = b.addExecutable(.{
+        .name = "client",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/client/main.zig"),
+            .target = wasm_target,
+            .optimize = if (optimize == .debug) .safe else optimize,
+            .strip = true,
+            .imports = &.{.{ .name = "shared", .module = b.createModule(.{
+                .root_source_file = shared_src,
+                .target = wasm_target,
+            }) }},
+        }),
+    });
+    client.entry = .disabled;
+    client.rdynamic = true;
+
+    // ---- server ----
+    const server_mod = b.createModule(.{
+        .root_source_file = b.path("src/server/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "shared", .module = b.createModule(.{
+            .root_source_file = shared_src,
+            .target = target,
+        }) }},
+    });
+    server_mod.addAnonymousImport("client.wasm", .{ .root_source_file = client.getEmittedBin() });
+    server_mod.addAnonymousImport("index.html", .{ .root_source_file = b.path("web/index.html") });
+    server_mod.addAnonymousImport("main.js", .{ .root_source_file = b.path("web/main.js") });
+
+    const server = b.addExecutable(.{ .name = "canvas-server", .root_module = server_mod });
+    b.installArtifact(server);
+
+    const run_cmd = b.addRunArtifact(server);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run the canvas server").dependOn(&run_cmd.step);
+
+    // ---- tests (native) ----
+    const test_step = b.step("test", "Run tests");
+    for ([_][]const u8{ "src/shared/root.zig", "src/client/Camera.zig", "src/client/grid.zig", "src/client/gpu.zig", "src/client/circuit.zig", "src/client/gate.zig", "src/client/challenge.zig", "src/client/selection.zig", "src/client/blueprint.zig", "src/client/frame.zig" }) |path| {
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "shared", .module = b.createModule(.{
+                .root_source_file = shared_src,
+                .target = target,
+            }) }},
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+}
