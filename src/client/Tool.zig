@@ -19,6 +19,9 @@ const Tool = @This();
 name: []const u8,
 /// Shortcut label drawn on the toolbar button.
 hint: []const u8 = "",
+/// Context hint shown in the status bar while this tool is active (the
+/// modifiers and buttons it reacts to), e.g. "R: ROTATE".
+help: []const u8 = "",
 /// Draw the toolbar icon into the square at `pos` (screen px) of side `size`.
 drawIcon: *const fn (b: *gpu.Batch, pos: [2]f32, size: f32, color: u32, dpr: f32) void = noIcon,
 /// CSS cursor while this tool is active (tools may override dynamically

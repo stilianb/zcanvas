@@ -37,6 +37,7 @@ fn logFn(
 export fn init() void {
     editor = .init(gpa);
     editor.loadBlueprints();
+    editor.loadName();
     editor.syncCursor();
 }
 

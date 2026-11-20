@@ -79,6 +79,8 @@ pub const Message = struct {
 
 pub const Client = struct {
     id: u32 = 0,
+    /// Display name (see `protocol.UserName`); all zeros = none.
+    name: protocol.UserName = @splat(0),
     outbox: Io.Queue(*Message),
     outbox_buf: [256]*Message = undefined,
 
@@ -124,6 +126,7 @@ pub fn join(room: *Room, client: *Client) !void {
 
     try room.clients.append(room.gpa, client);
     room.cursors_dirty = true; // newcomer should see existing cursors
+    room.broadcastUsersLocked();
     log.info("user {d} joined ({d} online)", .{ client.id, room.clients.items.len });
 }
 
@@ -141,6 +144,7 @@ pub fn leave(room: *Room, client: *Client) void {
 
     var buf: [5]u8 = undefined;
     room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.user_left), client.id), null);
+    room.broadcastUsersLocked();
     log.info("user {d} left ({d} online)", .{ client.id, room.clients.items.len });
 }
 
@@ -228,6 +232,15 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
                 const out: protocol.FrameOp = .{ .frame = f, .on = @intFromBool(op.on != 0) };
                 room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.frame), out), client);
             }
+        },
+        .set_name => {
+            // Exactly one well-formed name: only characters the font draws.
+            if (data.len != 1 + @sizeOf(protocol.UserName)) return error.BadMessage;
+            const name: protocol.UserName = data[1..][0..@sizeOf(protocol.UserName)].*;
+            if (!protocol.validUserName(&name)) return error.BadMessage;
+            if (std.mem.eql(u8, &name, &client.name)) return;
+            client.name = name;
+            room.broadcastUsersLocked();
         },
         _ => return error.BadMessage,
     }
@@ -386,6 +399,24 @@ pub fn restore(room: *Room, snap: persist.Snapshot) !RestoreStats {
     stats.links = room.links.count();
     stats.frames = room.frames.count();
     return stats;
+}
+
+/// Tell everyone who is connected (ids and names). Caller holds `mutex`.
+fn broadcastUsersLocked(room: *Room) void {
+    const n = room.clients.items.len;
+    if (n == 0) return;
+    const buf = room.gpa.alloc(u8, 1 + n * @sizeOf(protocol.UserEntry)) catch {
+        log.err("out of memory broadcasting users", .{});
+        return;
+    };
+    defer room.gpa.free(buf);
+    const entries = room.gpa.alloc(protocol.UserEntry, n) catch {
+        log.err("out of memory broadcasting users", .{});
+        return;
+    };
+    defer room.gpa.free(entries);
+    for (room.clients.items, entries) |c, *e| e.* = .{ .user = c.id, .name = c.name };
+    room.broadcastLocked(protocol.encodeUsers(buf, entries), null);
 }
 
 /// Send `bytes` to every client except `except`. Caller holds `mutex`.
