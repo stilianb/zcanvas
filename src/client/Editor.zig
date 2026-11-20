@@ -8,6 +8,12 @@
 //! `gate_states`. Nothing is sent to the server for it, so other users keep
 //! seeing the real pins. Any edit to the board's circuit drops the results;
 //! `passedLastRun` is the one predicate save gating goes through.
+//! Components (see "Challenges, boards and blueprints") are only created
+//! when the user asks: a passing challenge board offers a green SAVE (and
+//! a prompt on the board), and nothing is kept until it's clicked. NEW (in
+//! the components panel) puts up a custom board: the user adds pins with
+//! +IN / +OUT, types a name while the name field has focus, and SAVEs it as
+//! a custom component, which pastes, opens (EDIT) and deletes like the rest.
 const std = @import("std");
 const protocol = @import("shared").protocol;
 
@@ -21,6 +27,7 @@ const playback = @import("playback.zig");
 const selection = @import("selection.zig");
 const blueprint = @import("blueprint.zig");
 const clipboard = @import("clipboard.zig");
+const custom = @import("custom.zig");
 const panels = @import("panels.zig");
 const frame_mod = @import("frame.zig");
 const font = @import("font.zig");
@@ -101,9 +108,17 @@ pasting: bool = false,
 frames: frame_mod.Frames = .empty,
 /// Counter for new frame uids (see `newFrameUid`).
 next_frame: u16 = 0,
-/// Your copy of the passing circuit for each solved challenge (by
+/// Your copy of the passing circuit for each challenge you saved (by
 /// challenge id), pasted from the components panel. Saved in the browser.
 blueprints: [challenge.list.len]?blueprint.Blueprint = @splat(null),
+/// Components you designed on a custom board, in panel order. Saved in the
+/// browser (see custom.zig).
+customs: std.ArrayList(Custom) = .empty,
+/// Keys typed go to the custom board's name (see `typeName`).
+name_focus: bool = false,
+/// A custom component whose delete button was clicked once; a second click
+/// deletes it.
+pending_delete: ?u8 = null,
 /// A press on a side-panel item; dragging it onto the canvas places it.
 ui_drag: ?UiDrag = null,
 /// Whether the challenge that's up could be saved (see `updateSaveState`).
@@ -156,14 +171,27 @@ pub fn init(gpa: std.mem.Allocator) Editor {
 }
 
 pub const SaveState = enum {
-    /// No challenge is up.
+    /// No board is up.
     none,
-    /// The board doesn't pass: nothing can be saved.
+    /// Nothing can be saved: a challenge board that doesn't pass, or a
+    /// custom board without a usable name or pins.
     failing,
-    /// Passes, and differs from the saved component.
+    /// Could be saved, and no component exists for it yet (the user is
+    /// offered SAVE; nothing is created until they click it).
+    new,
+    /// Could be saved, and differs from the saved component.
     unsaved,
-    /// Passes, and matches the saved component.
+    /// Matches the saved component.
     saved,
+};
+
+pub const Custom = struct {
+    name: protocol.Name,
+    bp: blueprint.Blueprint,
+
+    pub fn nameText(c: *const Custom) []const u8 {
+        return protocol.nameSlice(&c.name);
+    }
 };
 
 pub const UiDrag = struct {
@@ -197,6 +225,57 @@ pub fn loadBlueprints(ed: *Editor) void {
         b64.Decoder.decode(bytes, text) catch continue;
         ed.blueprints[id] = blueprint.Blueprint.decode(ed.gpa, bytes, @intCast(id)) catch null;
     }
+    ed.loadCustoms();
+}
+
+/// Decode a stored base64 blueprint (null if missing, blank or broken).
+fn loadStored(ed: *Editor, key: []const u8, id: u8) ?blueprint.Blueprint {
+    const text = platform.storeGet(ed.gpa, key) orelse return null;
+    defer ed.gpa.free(text);
+    if (text.len == 0) return null;
+    const len = b64.Decoder.calcSizeForSlice(text) catch return null;
+    const bytes = ed.gpa.alloc(u8, len) catch return null;
+    defer ed.gpa.free(bytes);
+    b64.Decoder.decode(bytes, text) catch return null;
+    return blueprint.Blueprint.decode(ed.gpa, bytes, id) catch null;
+}
+
+fn loadCustoms(ed: *Editor) void {
+    const text = platform.storeGet(ed.gpa, custom.index_key) orelse return;
+    defer ed.gpa.free(text);
+    var names: [custom.max_count]protocol.Name = undefined;
+    const n = custom.parseIndex(text, &names);
+    for (names[0..n]) |*name| {
+        var key_buf: [64]u8 = undefined;
+        const bp = ed.loadStored(custom.storeKey(&key_buf, protocol.nameSlice(name)), protocol.custom_challenge) orelse continue;
+        ed.customs.append(ed.gpa, .{ .name = name.*, .bp = bp }) catch {
+            var tmp = bp;
+            tmp.deinit(ed.gpa);
+        };
+    }
+}
+
+/// Write the list of custom component names.
+fn storeCustomIndex(ed: *Editor) void {
+    var names: [custom.max_count]protocol.Name = undefined;
+    for (ed.customs.items, 0..) |c, i| names[i] = c.name;
+    var buf: [custom.max_count * (protocol.max_name_len + 1)]u8 = undefined;
+    platform.storeSet(custom.index_key, custom.formatIndex(&buf, names[0..ed.customs.items.len]));
+}
+
+/// Store a blueprint as base64 under `key`.
+fn storeBytes(ed: *Editor, key: []const u8, bp: *const blueprint.Blueprint) void {
+    const bytes = bp.encode(ed.gpa) catch return;
+    defer ed.gpa.free(bytes);
+    const text = ed.gpa.alloc(u8, b64.Encoder.calcSize(bytes.len)) catch return;
+    defer ed.gpa.free(text);
+    platform.storeSet(key, b64.Encoder.encode(text, bytes));
+}
+
+/// The custom component called `name`.
+pub fn customIndex(ed: *const Editor, name: []const u8) ?u8 {
+    for (ed.customs.items, 0..) |*c, i| if (std.mem.eql(u8, c.nameText(), name)) return @intCast(i);
+    return null;
 }
 
 /// The shared state selection and blueprints work on.
@@ -226,27 +305,73 @@ pub fn setFrame(ed: *Editor, f: frame_mod.Frame, on: bool) void {
     ed.rebuild();
 }
 
-/// Save the board (size, pins, circuit) as that challenge's component.
+/// Whether the board currently counts as passing its challenge: its last
+/// PLAY run passed and the circuit is unchanged since. This is the one
+/// predicate that gates saving a challenge's component (and updating it);
+/// custom boards have no truth table and don't use it.
+pub fn boardPasses(ed: *const Editor, board: *const challenge.Board) bool {
+    return ed.passedLastRun(board);
+}
+
+/// Whether the board may be saved as a component: a challenge board that
+/// passes, or a custom board with a usable name and at least one pin.
+fn canSave(ed: *const Editor, board: *const challenge.Board) bool {
+    if (!board.isCustom()) return ed.boardPasses(board);
+    if (custom.nameProblem(protocol.nameSlice(&board.name)) != null) return false;
+    return board.inputCount() + board.outputCount() > 0;
+}
+
+/// The saved component the board would replace, if any: its challenge's,
+/// or for a custom board the custom component with its name.
+fn savedFor(ed: *Editor, board: *const challenge.Board) ?*blueprint.Blueprint {
+    if (board.isCustom()) {
+        const i = ed.customIndex(protocol.nameSlice(&board.name)) orelse return null;
+        return &ed.customs.items[i].bp;
+    }
+    return if (ed.blueprints[board.id]) |*bp| bp else null;
+}
+
+/// Save the board (size, pins, circuit) as a component: its challenge's, or
+/// for a custom board the custom component with its name (replacing one
+/// with that name). Only called when the user clicks SAVE.
 fn store(ed: *Editor, board: *const challenge.Board) void {
-    if (!ed.passedLastRun(board)) return;
-    const bp = blueprint.capture(ed.gpa, &ed.tiles, &ed.links, &ed.frames, board) catch return;
-    const bytes = bp.encode(ed.gpa) catch {
-        var tmp = bp;
-        tmp.deinit(ed.gpa);
+    if (!ed.canSave(board)) return;
+    var bp = blueprint.capture(ed.gpa, &ed.tiles, &ed.links, &ed.frames, board) catch return;
+    var key_buf: [64]u8 = undefined;
+    if (board.isCustom()) {
+        const name = protocol.nameSlice(&board.name);
+        if (ed.customIndex(name)) |i| {
+            ed.customs.items[i].bp.deinit(ed.gpa);
+            ed.customs.items[i].bp = bp;
+        } else {
+            if (ed.customs.items.len >= custom.max_count) return bp.deinit(ed.gpa);
+            ed.customs.append(ed.gpa, .{ .name = board.name, .bp = bp }) catch return bp.deinit(ed.gpa);
+            ed.storeCustomIndex();
+        }
+        ed.storeBytes(custom.storeKey(&key_buf, name), &bp);
         return;
-    };
-    defer ed.gpa.free(bytes);
+    }
     if (ed.blueprints[board.id]) |*old| old.deinit(ed.gpa);
     ed.blueprints[board.id] = bp;
-    const text = ed.gpa.alloc(u8, b64.Encoder.calcSize(bytes.len)) catch return;
-    defer ed.gpa.free(text);
+    ed.storeBytes(storeKey(&key_buf, board.id), &bp);
+}
+
+/// Delete custom component `i` (from the panel and from storage).
+pub fn deleteCustom(ed: *Editor, i: u8) void {
+    if (i >= ed.customs.items.len) return;
+    var c = ed.customs.orderedRemove(i);
+    defer c.bp.deinit(ed.gpa);
     var key_buf: [64]u8 = undefined;
-    platform.storeSet(storeKey(&key_buf, board.id), b64.Encoder.encode(text, bytes));
+    platform.storeSet(custom.storeKey(&key_buf, c.nameText()), "");
+    ed.storeCustomIndex();
+    ed.pending_delete = null;
+    ed.power_dirty = true; // save state may change
+    ed.rebuild();
 }
 
 /// Whether the board (size, pins, circuit) is the saved component.
 fn matchesSaved(ed: *Editor, board: *const challenge.Board) bool {
-    const saved = if (ed.blueprints[board.id]) |*bp| bp else return false;
+    const saved = ed.savedFor(board) orelse return false;
     var bp = blueprint.capture(ed.gpa, &ed.tiles, &ed.links, &ed.frames, board) catch return false;
     defer bp.deinit(ed.gpa);
     const a = bp.encode(ed.gpa) catch return false;
@@ -256,20 +381,20 @@ fn matchesSaved(ed: *Editor, board: *const challenge.Board) bool {
     return std.mem.eql(u8, a, b);
 }
 
-/// Recompute `save_state` for the challenge that's up. Solving a challenge
-/// for the first time saves its component right away (unlocking it); after
-/// that, changes are only kept by pressing SAVE.
+/// Recompute `save_state` for the board that's up. Nothing is ever saved
+/// here: a board that could be saved is only offered (`new` / `unsaved`),
+/// and kept when the user presses SAVE.
 fn updateSaveState(ed: *Editor) void {
-    if (ed.boards.items.len == 0) {
+    const board = ed.activeBoard() orelse {
         ed.save_state = .none;
+        ed.name_focus = false;
         return;
-    }
-    const board = &ed.boards.items[0];
-    if (!ed.passedLastRun(board)) {
+    };
+    if (!board.isCustom()) ed.name_focus = false;
+    if (!ed.canSave(board)) {
         ed.save_state = .failing;
-    } else if (ed.blueprints[board.id] == null) {
-        ed.store(board);
-        ed.save_state = .saved;
+    } else if (ed.savedFor(board) == null) {
+        ed.save_state = .new;
     } else {
         ed.save_state = if (ed.matchesSaved(board)) .saved else .unsaved;
     }
@@ -303,6 +428,7 @@ pub fn togglePlay(ed: *Editor, instant: bool) void {
         ed.run.clear();
     } else if (ed.boards.items.len > 0) {
         const board = &ed.boards.items[0];
+        if (board.isCustom()) return; // no truth table to run
         if (!ed.run.running()) ed.run.start(board.uid, ed.board_fingerprint, board.challenge().table);
         if (instant) ed.run.finish(ed, rowBits);
     }
@@ -341,12 +467,133 @@ fn showingRun(ed: *const Editor) bool {
     return ed.run.current() != null and ed.boards.items.len > 0;
 }
 
-/// SAVE: keep the board that's up, if it passes.
+/// The board that's up (only one is at a time), if any.
+pub fn activeBoard(ed: *const Editor) ?*const challenge.Board {
+    return if (ed.boards.items.len > 0) &ed.boards.items[0] else null;
+}
+
+/// The custom board that's up, if any.
+pub fn activeCustom(ed: *const Editor) ?*const challenge.Board {
+    const b = ed.activeBoard() orelse return null;
+    return if (b.isCustom()) b else null;
+}
+
+/// SAVE: keep the board that's up as a component, if it can be saved.
 pub fn saveActive(ed: *Editor) void {
-    if (ed.save_state != .unsaved) return;
+    if (ed.save_state != .new and ed.save_state != .unsaved) return;
     ed.store(&ed.boards.items[0]);
-    ed.save_state = .saved;
+    ed.name_focus = false;
+    ed.power_dirty = true; // recompute the save state
     ed.rebuild();
+}
+
+/// Default size of a new custom board.
+const custom_size: grid.Cell = .{ .x = 12, .y = 9 };
+
+/// NEW: put up an empty, unnamed custom board in view (replacing the board
+/// that's up), with the name field focused. Steps right until the board's
+/// area is clear.
+pub fn newCustomBoard(ed: *Editor) bool {
+    const start = ed.viewCenter();
+    for (0..12) |k| {
+        const center: grid.Cell = .{ .x = start.x + @as(i32, @intCast(k)) * (custom_size.x + 4), .y = start.y };
+        const anchor: grid.Cell = .{ .x = center.x - @divTrunc(custom_size.x, 2), .y = center.y - @divTrunc(custom_size.y, 2) };
+        if (!ed.areaFree(anchor, custom_size)) continue;
+        ed.putBoard(.{ .uid = ed.newFrameUid(), .kind = .board, .challenge = protocol.custom_challenge, .anchor = anchor, .size = custom_size }, &.{});
+        if (k > 0) ed.focus(center);
+        ed.name_focus = true;
+        return true;
+    }
+    return false;
+}
+
+/// Whether every cell of the rectangle is free (challenge pins count as
+/// free: putting a board up removes them).
+fn areaFree(ed: *const Editor, anchor: grid.Cell, size: grid.Cell) bool {
+    var y = anchor.y;
+    while (y < anchor.y + size.y) : (y += 1) {
+        var x = anchor.x;
+        while (x < anchor.x + size.x) : (x += 1) if (!ed.cellFree(.{ .x = x, .y = y }, true)) return false;
+    }
+    return true;
+}
+
+/// Whether the custom board that's up can take another pin of `kind`.
+pub fn canAddPin(ed: *const Editor, kind: challenge.PinKind) bool {
+    const board = ed.activeCustom() orelse return false;
+    return switch (kind) {
+        .input => board.inputCount() < protocol.max_challenge_inputs,
+        .output => board.outputCount() < protocol.max_challenge_outputs,
+    };
+}
+
+/// +IN / +OUT: add the next pin to the custom board that's up, on the first
+/// free cell of its left (inputs) or right (outputs) edge, odd rows first so
+/// pins start out spaced. Drag it elsewhere on the border afterwards.
+pub fn addCustomPin(ed: *Editor, kind: challenge.PinKind) bool {
+    if (!ed.canAddPin(kind)) return false;
+    const board = ed.activeCustom().?;
+    const index = if (kind == .input) board.inputCount() else board.outputCount();
+    const x = if (kind == .input) board.anchor.x else board.anchor.x + board.size.x - 1;
+    for ([_]i32{ 1, 0 }) |parity| {
+        var dy: i32 = 1;
+        while (dy < board.size.y - 1) : (dy += 1) {
+            if (@mod(dy, 2) != parity) continue;
+            const c: grid.Cell = .{ .x = x, .y = board.anchor.y + dy };
+            if (!ed.cellFree(c, false)) continue;
+            ed.setTile(.top(c), challenge.pinTile(protocol.custom_challenge, kind, index));
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Remove a custom board's pin; later pins of its kind move down one index
+/// (so the numbering stays 0, 1, 2...).
+pub fn removeCustomPin(ed: *Editor, cell: grid.Cell) bool {
+    const t = ed.tileAt(cell) orelse return false;
+    const pin = challenge.pinOf(t) orelse return false;
+    if (pin.id != protocol.custom_challenge) return false;
+    const f = frame_mod.boardAt(&ed.frames, cell) orelse return false;
+    ed.setTile(.top(cell), .{ .kind = .none });
+    var later: std.ArrayList(grid.Cell) = .empty;
+    defer later.deinit(ed.gpa);
+    for (ed.tiles.keys(), ed.tiles.values()) |n, other| {
+        if (n.layer != .top or !frame_mod.onBorder(f, n.cell)) continue;
+        const p = challenge.pinOf(other) orelse continue;
+        if (p.id == pin.id and p.kind == pin.kind and p.index > pin.index) later.append(ed.gpa, n.cell) catch {};
+    }
+    for (later.items) |c| {
+        var moved = ed.tileAt(c).?;
+        moved.part -= 1;
+        ed.setTile(.top(c), moved);
+    }
+    return true;
+}
+
+/// A key typed while the custom board's name has focus. Returns whether it
+/// was used: name characters (see custom.nameChar) are added, up to
+/// `protocol.max_name_len`; Backspace deletes; Enter / Escape end editing.
+fn typeName(ed: *Editor, k: input.Key) bool {
+    if (!ed.name_focus or k.mods.primary() or k.mods.alt) return false;
+    const board = ed.activeCustom() orelse {
+        ed.name_focus = false;
+        return false;
+    };
+    // The frame itself, not `board` (boards are only refreshed on redraw,
+    // and several keys can arrive before that).
+    var f = ed.frames.get(board.uid) orelse return false;
+    const len = f.nameText().len;
+    if (std.mem.eql(u8, k.key, "Enter") or std.mem.eql(u8, k.key, "Escape")) {
+        ed.name_focus = false;
+    } else if (std.mem.eql(u8, k.key, "Backspace")) {
+        if (len > 0) f.name[len - 1] = 0;
+    } else if (custom.nameChar(k.key)) |c| {
+        if (len < protocol.max_name_len) f.name[len] = c;
+    } else return false;
+    ed.setFrame(f, true);
+    ed.rebuild();
+    return true;
 }
 
 /// Put up a board: replaces any board on the canvas, then adds the frame
@@ -362,12 +609,24 @@ fn putBoard(ed: *Editor, f: frame_mod.Frame, pins: []const blueprint.Pin) void {
 /// them, in view. Returns false if there's no room for it.
 pub fn openComponent(ed: *Editor, id: u8) bool {
     const bp = if (ed.blueprints[id]) |*bp| bp else return false;
+    return ed.openBlueprint(bp, id, @splat(0));
+}
+
+/// EDIT on custom component `i`: its custom board, named, with its pins and
+/// circuit (save changes with SAVE).
+pub fn openCustom(ed: *Editor, i: u8) bool {
+    if (i >= ed.customs.items.len) return false;
+    const c = &ed.customs.items[i];
+    return ed.openBlueprint(&c.bp, protocol.custom_challenge, c.name);
+}
+
+fn openBlueprint(ed: *Editor, bp: *const blueprint.Blueprint, id: u8, name: protocol.Name) bool {
     const start = ed.viewCenter();
     for (0..12) |k| {
         const center: grid.Cell = .{ .x = start.x + @as(i32, @intCast(k)) * (bp.size.x + 4), .y = start.y };
         const origin = bp.originForCenter(center);
         if (!bp.fits(&ed.tiles, origin, true)) continue;
-        ed.putBoard(.{ .uid = ed.newFrameUid(), .kind = .board, .challenge = id, .anchor = origin, .size = bp.size }, bp.pins.items);
+        ed.putBoard(.{ .uid = ed.newFrameUid(), .kind = .board, .challenge = id, .anchor = origin, .size = bp.size, .name = name }, bp.pins.items);
         ed.pasteCircuit(bp, origin);
         ed.focus(center);
         return true;
@@ -378,7 +637,7 @@ pub fn openComponent(ed: *Editor, id: u8) bool {
 /// Place a blueprint's circuit (tiles, links, the links to its pins, and the
 /// modules it contains) with the board's top-left at `origin`.
 fn pasteCircuit(ed: *Editor, bp: *const blueprint.Blueprint, origin: grid.Cell) void {
-    for (bp.frames.items) |sf| ed.setFrame(.{ .uid = ed.newFrameUid(), .kind = .module, .challenge = sf.challenge, .anchor = blueprint.shift(sf.anchor, origin), .size = sf.size }, true);
+    for (bp.frames.items) |sf| ed.setFrame(sf.frame(ed.newFrameUid(), origin), true);
     for (bp.tiles.items) |op| ed.setTile(blueprint.shiftNode(op.node, origin), op.tile);
     for (bp.links.items) |l| {
         const e = blueprint.shiftLink(l, origin).ends();
@@ -402,9 +661,21 @@ pub fn boardFor(ed: *const Editor, id: u8) ?*const challenge.Board {
 /// pasted module is selected, ready to be moved with the cursor tool.
 pub fn pasteBlueprint(ed: *Editor, id: u8, center: grid.Cell) bool {
     const bp = if (ed.blueprints[id]) |*bp| bp else return false;
+    return ed.pasteModule(bp, id, @splat(0), center);
+}
+
+/// Paste custom component `i` (as `pasteBlueprint`). The module frame
+/// carries the name, so other clients show it too.
+pub fn pasteCustom(ed: *Editor, i: u8, center: grid.Cell) bool {
+    if (i >= ed.customs.items.len) return false;
+    const c = &ed.customs.items[i];
+    return ed.pasteModule(&c.bp, protocol.custom_challenge, c.name, center);
+}
+
+fn pasteModule(ed: *Editor, bp: *const blueprint.Blueprint, id: u8, name: protocol.Name, center: grid.Cell) bool {
     const origin = bp.originForCenter(center);
     if (!bp.fits(&ed.tiles, origin, false)) return false;
-    ed.setFrame(.{ .uid = ed.newFrameUid(), .kind = .module, .challenge = id, .anchor = origin, .size = bp.size }, true);
+    ed.setFrame(.{ .uid = ed.newFrameUid(), .kind = .module, .challenge = id, .anchor = origin, .size = bp.size, .name = name }, true);
     for (bp.pins.items) |p| ed.setTile(.top(blueprint.shift(p.cell, origin)), .{ .kind = .port, .color = id, .part = p.index, .rot = p.kind });
     ed.pasteCircuit(bp, origin);
     ed.setTool(.pointer);
@@ -414,11 +685,21 @@ pub fn pasteBlueprint(ed: *Editor, id: u8, center: grid.Cell) bool {
     return true;
 }
 
+/// The blueprint behind a component item (null for challenges).
+fn itemBlueprint(ed: *const Editor, item: panels.Item) ?*const blueprint.Blueprint {
+    return switch (item) {
+        .challenge => null,
+        .component => |id| if (ed.blueprints[id]) |*bp| bp else null,
+        .custom => |i| if (i < ed.customs.items.len) &ed.customs.items[i].bp else null,
+    };
+}
+
 /// Place a panel item centered on `center`.
 fn placeItem(ed: *Editor, item: panels.Item, center: grid.Cell) bool {
     return switch (item) {
         .challenge => |id| ed.placeBoard(challenge.anchorForCenter(center, id), id),
         .component => |id| ed.pasteBlueprint(id, center),
+        .custom => |i| ed.pasteCustom(i, center),
     };
 }
 
@@ -449,7 +730,7 @@ fn clickItem(ed: *Editor, item: panels.Item) void {
     };
     const step: i32 = switch (item) {
         .challenge => |id| challenge.boardSize(&challenge.list[id]).x + 4,
-        .component => |id| if (ed.blueprints[id]) |bp| bp.size.x + 3 else return,
+        .component, .custom => if (ed.itemBlueprint(item)) |bp| bp.size.x + 3 else return,
     };
     const start = ed.viewCenter();
     for (0..12) |k| {
@@ -471,13 +752,15 @@ fn drawItemGhost(ed: *Editor, b: *gpu.Batch, item: panels.Item, cell: grid.Cell)
             drawBoardBackground(b, anchor, challenge.boardSize(&challenge.list[id]), if (fits) theme.surface0 else theme.red, 0.25, d);
             var it = challenge.defaultPins(anchor, id);
             while (it.next()) |pin| drawTile(b, grid.origin(pin.cell), grid.size, pin.tile, .top, 0, false, theme.preview_alpha);
-            drawBoardTitle(b, anchor, id, if (fits) "" else "NO ROOM", theme.red, theme.preview_alpha);
+            drawBoardTitle(b, anchor, challenge.list[id].name, if (fits) "" else "NO ROOM", theme.red, theme.preview_alpha);
         },
-        .component => |id| {
-            const bp = if (ed.blueprints[id]) |*bp| bp else return;
+        .component, .custom => {
+            const bp = ed.itemBlueprint(item) orelse return;
+            const id = if (item == .component) item.component else protocol.custom_challenge;
+            const name: protocol.Name = if (item == .custom) ed.customs.items[item.custom].name else @splat(0);
             const origin = bp.originForCenter(cell);
             const fits = bp.fits(&ed.tiles, origin, false);
-            drawModule(b, .{ .uid = 0, .kind = .module, .challenge = id, .anchor = origin, .size = bp.size }, if (fits) theme.gate else theme.red, theme.preview_alpha, d);
+            drawModule(b, .{ .uid = 0, .kind = .module, .challenge = id, .anchor = origin, .size = bp.size, .name = name }, if (fits) theme.gate else theme.red, theme.preview_alpha, d);
             drawBlueprint(b, bp, id, origin, true);
         },
     }
@@ -486,7 +769,7 @@ fn drawItemGhost(ed: *Editor, b: *gpu.Batch, item: panels.Item, cell: grid.Cell)
 /// A blueprint's circuit drawn translucently at `origin` (with ports where
 /// its pins were, if `ports`).
 fn drawBlueprint(b: *gpu.Batch, bp: *const blueprint.Blueprint, id: u8, origin: grid.Cell, ports: bool) void {
-    for (bp.frames.items) |sf| drawModule(b, .{ .uid = 0, .kind = .module, .challenge = sf.challenge, .anchor = blueprint.shift(sf.anchor, origin), .size = sf.size }, theme.gate, theme.preview_alpha, 1);
+    for (bp.frames.items) |sf| drawModule(b, sf.frame(0, origin), theme.gate, theme.preview_alpha, 1);
     const Has = struct {
         fn has(p: *const blueprint.Blueprint, l: grid.Link) bool {
             return p.hasLink(l);
@@ -842,10 +1125,12 @@ pub fn removeBoards(ed: *Editor) void {
     for (boards.items) |f| ed.setFrame(f, false);
 }
 
-/// Remove the board if `cell` holds one of its pins.
+/// Remove the board if `cell` holds one of its pins. On a custom board,
+/// only that pin goes (see `removeCustomPin`).
 pub fn removeBoardAt(ed: *Editor, cell: grid.Cell) bool {
     const t = ed.tileAt(cell) orelse return false;
-    if (challenge.pinOf(t) == null) return false;
+    const pin = challenge.pinOf(t) orelse return false;
+    if (pin.id == protocol.custom_challenge) return ed.removeCustomPin(cell);
     ed.removeBoards();
     return true;
 }
@@ -880,14 +1165,14 @@ pub const max_pins = protocol.max_challenge_inputs + protocol.max_challenge_outp
 /// pin would land on something).
 pub fn resizePlan(ed: *const Editor, board: *const challenge.Board, size: grid.Cell, out: *[max_pins]PinMove) ?usize {
     if (size.x < challenge.min_size or size.y < challenge.min_size or size.x > protocol.max_frame_size or size.y > protocol.max_frame_size) return null;
-    const c = board.challenge();
+    const n_in = board.inputCount();
     var f = board.frame();
     const right = f.anchor.x + f.size.x - 1;
     const bottom = f.anchor.y + f.size.y - 1;
     f.size = size;
     var n: usize = 0;
-    for (0..c.inputs + c.outputs) |k| {
-        const from = if (k < c.inputs) board.pinCell(.input, k) else board.pinCell(.output, k - c.inputs);
+    for (0..n_in + board.outputCount()) |k| {
+        const from = if (k < n_in) board.pinCell(.input, k) else board.pinCell(.output, k - n_in);
         var to = from;
         if (from.x == right) to.x = f.anchor.x + size.x - 1;
         if (from.y == bottom) to.y = f.anchor.y + size.y - 1;
@@ -1105,6 +1390,13 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
     ed.setMods(mods);
     if (ed.pointer_owner != null or ed.pointer_on_toolbar or ed.ui_drag != null) return; // already pressed
 
+    // Any press ends name editing and cancels a half-done delete (unless
+    // it's on the name field / that delete button again).
+    const pending = ed.pending_delete;
+    if (ed.name_focus or pending != null) ed.rebuild();
+    ed.name_focus = false;
+    ed.pending_delete = null;
+
     if (button == .left) {
         if (ed.uiHit(sx, sy)) |hit| {
             switch (hit) {
@@ -1119,9 +1411,17 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
                 .save_challenge => ed.saveActive(),
                 .play => ed.togglePlay(mods.shift),
                 .edit_component => |id| _ = ed.openComponent(id),
+                .edit_custom => |i| _ = ed.openCustom(i),
+                .delete_custom => |i| {
+                    if (pending == i) ed.deleteCustom(i) else ed.pending_delete = i;
+                },
+                .new_custom => _ = ed.newCustomBoard(),
+                .custom_name => ed.name_focus = ed.activeCustom() != null,
+                .add_pin => |kind| _ = ed.addCustomPin(kind),
                 .panel => {},
             }
             ed.pointer_on_toolbar = true;
+            ed.rebuild();
             return;
         }
     }
@@ -1223,6 +1523,9 @@ pub fn wheel(ed: *Editor, sx: f32, sy: f32, dx: f32, dy: f32, mods: input.Mods) 
 /// Returns true if the key was handled (JS then calls preventDefault).
 pub fn keyDown(ed: *Editor, k: input.Key) bool {
     ed.setMods(k.mods);
+    // While the custom board's name has focus, typing goes there (before
+    // tool shortcuts, which are letters too).
+    if (ed.typeName(k)) return true;
     for (bindings.keys) |b| {
         if (!bindings.match(b, k)) continue;
         ed.runAction(b.action, k);
@@ -1393,12 +1696,13 @@ fn refreshPower(ed: *Editor) void {
     ed.power_dirty = false;
     circuit.computePowered(ed.gpa, &ed.tiles, &ed.links, &ed.gate_states, &ed.powered) catch {};
     challenge.findBoards(ed.gpa, &ed.tiles, &ed.frames, &ed.boards) catch {};
-    if (ed.boards.items.len > 0) {
+    if (ed.boards.items.len > 0 and !ed.boards.items[0].isCustom()) {
         const board = &ed.boards.items[0];
         // On failure, a value no run has: drop the results to be safe.
         ed.board_fingerprint = challenge.fingerprint(ed.gpa, &ed.tiles, &ed.links, board) catch ed.board_fingerprint +% 1;
         if (ed.run.sync(board.uid, ed.board_fingerprint)) ed.rebuild();
     } else {
+        // No board, or a custom one (no truth table): no run to keep.
         if (ed.run.sync(null, 0)) ed.rebuild();
     }
     ed.updateSaveState();
@@ -1593,7 +1897,9 @@ pub fn drawModule(b: *gpu.Batch, f: frame_mod.Frame, outline: u32, alpha: f32, d
     const size = cellsToWorld(f.size);
     b.rectWorld(pos, size, 0, withAlpha(theme.mantle, 0.55 * alpha));
     drawOutline(b, pos, size, 1.5, withAlpha(outline, 0.8 * alpha));
-    const name = if (challenge.get(f.challenge)) |c| c.name else "?";
+    // Custom components carry their name in the frame (synced), so this
+    // works without the blueprint.
+    const name = if (challenge.get(f.challenge)) |c| c.name else if (f.nameText().len > 0) f.nameText() else "?";
     const g: f32 = 2;
     b.textWorld(.{ pos[0] + 2, pos[1] - font.rows * g - 3 }, g, name, withAlpha(outline, alpha));
 }
@@ -1601,13 +1907,13 @@ pub fn drawModule(b: *gpu.Batch, f: frame_mod.Frame, outline: u32, alpha: f32, d
 /// World-space font cell for board labels.
 const board_text: f32 = 3;
 
-/// Title above a board: the challenge name and how many rows pass.
-pub fn drawBoardTitle(b: *gpu.Batch, anchor: grid.Cell, id: u8, status: []const u8, status_color: u32, alpha: f32) void {
-    const c = challenge.get(id) orelse return;
+/// Title above a board: its name and a status (how many rows pass, or a
+/// hint).
+pub fn drawBoardTitle(b: *gpu.Batch, anchor: grid.Cell, name: []const u8, status: []const u8, status_color: u32, alpha: f32) void {
     const o = grid.origin(anchor);
     const y = o[1] - font.rows * board_text - 6;
-    b.textWorld(.{ o[0], y }, board_text, c.name, withAlpha(theme.text, alpha));
-    const x = o[0] + font.width(c.name, board_text) + 3 * font.advance * board_text;
+    b.textWorld(.{ o[0], y }, board_text, name, withAlpha(theme.text, alpha));
+    const x = o[0] + font.width(name, board_text) + 3 * font.advance * board_text;
     b.textWorld(.{ x, y }, board_text, status, withAlpha(status_color, alpha));
 }
 
@@ -1634,10 +1940,31 @@ fn drawPlayButton(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Boar
     b.textWorld(.{ r[0] + 2 * board_text, r[1] + 2 * board_text }, board_text, label, fg);
 }
 
+/// A custom board's title: its name and what to do next.
+fn drawCustomTitle(b: *gpu.Batch, board: *const challenge.Board, state: SaveState) void {
+    const name = protocol.nameSlice(&board.name);
+    const problem = custom.nameProblem(name);
+    const status: []const u8 = if (board.inputCount() + board.outputCount() == 0)
+        "ADD PINS: +IN +OUT"
+    else if (problem == .empty)
+        "TYPE A NAME"
+    else if (problem == .challenge)
+        "NAME TAKEN BY A CHALLENGE"
+    else switch (state) {
+        .new => "CLICK SAVE TO KEEP IT",
+        .unsaved => "UNSAVED CHANGES",
+        .saved => "SAVED",
+        .none, .failing => "",
+    };
+    const color = if (state == .new or state == .unsaved) theme.toggle_on else theme.subtext;
+    drawBoardTitle(b, board.anchor, if (name.len > 0) name else "NEW", status, color, 1);
+}
+
 /// The truth table, right of the board: one row per input combination.
 /// Until PLAY runs, rows are neutral (not run). During a run the row on
 /// show is highlighted, and rows turn green or red as they're evaluated.
 fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Board) void {
+    if (board.isCustom()) return drawCustomTitle(b, board, if (ed.isActive(board)) ed.save_state else .none);
     const c = board.challenge();
     const total = challenge.combos(c);
     // Results only count for the active board's circuit as it is.
@@ -1650,11 +1977,12 @@ fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Bo
         .not_run => .{ "NOT RUN", theme.overlay0 },
         .running => .{ std.fmt.bufPrint(&buf, "RUN {d}/{d}", .{ run.row + 1, total }) catch "", theme.accent },
         .done => if (run.passed())
-            .{ "PASS", theme.toggle_on }
+            // Passing, nothing saved yet: offer to keep it.
+            .{ if (ed.isActive(board) and ed.save_state == .new) "PASS: CLICK SAVE TO KEEP IT" else "PASS", theme.toggle_on }
         else
             .{ std.fmt.bufPrint(&buf, "{d}/{d}", .{ run.passedRows(), total }) catch "", theme.red },
     };
-    drawBoardTitle(b, board.anchor, board.id, status, status_color, 1);
+    drawBoardTitle(b, board.anchor, c.name, status, status_color, 1);
     if (ed.isActive(board)) ed.drawPlayButton(b, board);
 
     const o = grid.origin(.{ .x = board.anchor.x + board.size.x, .y = board.anchor.y });
@@ -1797,14 +2125,26 @@ fn toolbar(ed: *const Editor) Toolbar {
 pub const UiHit = union(enum) {
     /// Row in a side panel (challenges / components).
     item: panels.Item,
-    /// The close button on the active challenge's row.
+    /// The close button on the active challenge's row (or the custom board's
+    /// controls): removes the board.
     close_challenge,
-    /// The save button on the active challenge's row.
+    /// The save button on the active challenge's row (or the custom board's
+    /// controls).
     save_challenge,
     /// PLAY / STOP above the active board (in world space).
     play,
     /// The edit button on a component's row (challenge id).
     edit_component: u8,
+    /// The edit / delete buttons on a custom component's row (index into
+    /// `customs`).
+    edit_custom: u8,
+    delete_custom: u8,
+    /// NEW in the components panel's title: put up a custom board.
+    new_custom,
+    /// The custom board's name field (click to type a name).
+    custom_name,
+    /// +IN / +OUT on the custom board's controls.
+    add_pin: challenge.PinKind,
     /// Toolbar button (index into `bindings.toolbar`).
     tool: usize,
     /// Item in the active tool's options row.
@@ -1878,7 +2218,7 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
         }
     }
     if (panels.hit(ed, sx, sy)) |h| return h;
-    if (ed.boards.items.len > 0) {
+    if (ed.boards.items.len > 0 and !ed.boards.items[0].isCustom()) {
         const r = playButton(&ed.boards.items[0]);
         const w = ed.camera.toWorld(sx, sy);
         if (inRect(w[0], w[1], r[0], r[1], r[2], r[3])) return .play;

@@ -1,6 +1,7 @@
 //! Blueprints: copies of circuits you built, to paste again elsewhere.
 //!
-//! When a challenge board passes, its circuit is captured: every node
+//! When the user saves a board (a passing challenge board, or a custom board
+//! with its own pins), its circuit is captured: every node
 //! connected to the board's pins through links (a gate counts as one piece:
 //! reaching any of its cells takes all nine), plus the board's size and where
 //! each pin sits on its border. Everything is stored relative to the board's
@@ -14,7 +15,8 @@
 //!   inside the circuit (components it was built from) come along too.
 //!
 //! Blueprints are stored as bytes (see `encode`), so the client can keep them
-//! between sessions.
+//! between sessions. Nested modules keep their custom component's name, so a
+//! paste shows it on every client.
 const std = @import("std");
 const protocol = @import("shared").protocol;
 const circuit = @import("circuit.zig");
@@ -42,6 +44,21 @@ pub const Pin = extern struct {
 
 /// A module frame inside the circuit, relative to the board's top-left.
 pub const SubFrame = extern struct {
+    anchor: Cell,
+    size: Cell,
+    challenge: u8,
+    /// Custom components: the name (as `protocol.Frame.name`).
+    name: protocol.Name = @splat(0),
+    _pad: u8 = 0,
+
+    /// The module frame this describes, with the board's top-left at `origin`.
+    pub fn frame(sf: SubFrame, uid: u32, origin: Cell) protocol.Frame {
+        return .{ .uid = uid, .kind = .module, .challenge = sf.challenge, .anchor = shift(sf.anchor, origin), .size = sf.size, .name = sf.name };
+    }
+};
+
+/// `SubFrame` in format 3 (no names).
+const SubFrame3 = extern struct {
     anchor: Cell,
     size: Cell,
     challenge: u8,
@@ -96,7 +113,8 @@ pub const Blueprint = struct {
         return true;
     }
 
-    const magic = "BP3\x00";
+    const magic = "BP4\x00";
+    const magic3 = "BP3\x00";
 
     const Header = extern struct {
         size: Cell,
@@ -107,8 +125,9 @@ pub const Blueprint = struct {
         frames: u32,
     };
 
-    /// Bytes: "BP3\0", a `Header`, then the tiles, links, pins, pin links
-    /// and frames. (Older formats are still read; see `decode`.)
+    /// Bytes: "BP4\0", a `Header`, then the tiles, links, pins, pin links
+    /// and frames. Format 4 is format 3 with names in the frames (modules of
+    /// custom components). Older formats are still read; see `decode`.
     pub fn encode(bp: *const Blueprint, gpa: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
@@ -138,7 +157,8 @@ pub const Blueprint = struct {
         var bp: Blueprint = .{};
         errdefer bp.deinit(gpa);
         var r: Reader = .{ .bytes = bytes };
-        if (std.mem.startsWith(u8, bytes, magic)) {
+        const v4 = std.mem.startsWith(u8, bytes, magic);
+        if (v4 or std.mem.startsWith(u8, bytes, magic3)) {
             r.bytes = bytes[magic.len..];
             const h = try r.one(Header);
             if (h.size.x < 1 or h.size.y < 1 or h.size.x > protocol.max_frame_size or h.size.y > protocol.max_frame_size) return error.BadBlueprint;
@@ -147,7 +167,19 @@ pub const Blueprint = struct {
             try r.many(gpa, Link, h.links, &bp.links);
             try r.many(gpa, Pin, h.pins, &bp.pins);
             try r.many(gpa, Link, h.pin_links, &bp.pin_links);
-            try r.many(gpa, SubFrame, h.frames, &bp.frames);
+            if (v4) {
+                try r.many(gpa, SubFrame, h.frames, &bp.frames);
+                for (bp.frames.items) |*sf| {
+                    sf._pad = 0;
+                    const f = sf.frame(0, .{ .x = 0, .y = 0 });
+                    if (!f.nameOk()) return error.BadBlueprint;
+                }
+            } else {
+                var old: std.ArrayList(SubFrame3) = .empty;
+                defer old.deinit(gpa);
+                try r.many(gpa, SubFrame3, h.frames, &old);
+                for (old.items) |sf| try bp.frames.append(gpa, .{ .anchor = sf.anchor, .size = sf.size, .challenge = sf.challenge });
+            }
             return bp;
         }
 
@@ -232,15 +264,16 @@ fn isPin(t: Tile) bool {
 /// Capture the board: its size, pin positions, and the circuit wired to its
 /// pins (with any modules that circuit contains).
 pub fn capture(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, links: *const circuit.Links, frames: *const frame_mod.Frames, board: *const challenge.Board) !Blueprint {
-    const c = board.challenge();
+    const n_in = board.inputCount();
+    const n_out = board.outputCount();
     var seen: std.AutoArrayHashMapUnmanaged(Node, void) = .empty;
     defer seen.deinit(gpa);
     var queue: std.ArrayList(Node) = .empty;
     defer queue.deinit(gpa);
 
     // Start from what's linked to the pins; never step onto any pin.
-    for (0..c.inputs) |i| try queue.append(gpa, .top(board.pinCell(.input, i)));
-    for (0..c.outputs) |j| try queue.append(gpa, .top(board.pinCell(.output, j)));
+    for (0..n_in) |i| try queue.append(gpa, .top(board.pinCell(.input, i)));
+    for (0..n_out) |j| try queue.append(gpa, .top(board.pinCell(.output, j)));
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
         const n = queue.items[head];
@@ -270,8 +303,8 @@ pub fn capture(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, links: *cons
     const to_board: Cell = .{ .x = -board.anchor.x, .y = -board.anchor.y };
     var bp: Blueprint = .{ .size = board.size };
     errdefer bp.deinit(gpa);
-    for (0..c.inputs) |i| try bp.pins.append(gpa, .{ .cell = shift(board.pinCell(.input, i), to_board), .kind = 0, .index = @intCast(i) });
-    for (0..c.outputs) |j| try bp.pins.append(gpa, .{ .cell = shift(board.pinCell(.output, j), to_board), .kind = 1, .index = @intCast(j) });
+    for (0..n_in) |i| try bp.pins.append(gpa, .{ .cell = shift(board.pinCell(.input, i), to_board), .kind = 0, .index = @intCast(i) });
+    for (0..n_out) |j| try bp.pins.append(gpa, .{ .cell = shift(board.pinCell(.output, j), to_board), .kind = 1, .index = @intCast(j) });
     for (bp.pins.items) |p| {
         const cell = shift(p.cell, board.anchor);
         for (Link.aroundNode(.top(cell))) |l| {
@@ -297,7 +330,7 @@ pub fn capture(gpa: std.mem.Allocator, tiles: *const circuit.Tiles, links: *cons
         const holds = for (seen.keys()) |n| {
             if (frame_mod.contains(f, n.cell)) break true;
         } else false;
-        if (holds) try bp.frames.append(gpa, .{ .anchor = shift(f.anchor, to_board), .size = f.size, .challenge = f.challenge });
+        if (holds) try bp.frames.append(gpa, .{ .anchor = shift(f.anchor, to_board), .size = f.size, .challenge = f.challenge, .name = f.name });
     }
     return bp;
 }
@@ -368,6 +401,74 @@ test "capture takes the circuit between the pins, the pins and the board size" {
     try testing.expectEqualSlices(Pin, bp.pins.items, back.pins.items);
     try testing.expectEqualSlices(Link, bp.pin_links.items, back.pin_links.items);
     try testing.expectEqualSlices(SubFrame, bp.frames.items, back.frames.items);
+}
+
+test "custom boards capture their own pins and named modules; format 3 still loads" {
+    const gpa = testing.allocator;
+    var tiles: circuit.Tiles = .empty;
+    defer tiles.deinit(gpa);
+    var links: circuit.Links = .empty;
+    defer links.deinit(gpa);
+    var frames: frame_mod.Frames = .empty;
+    defer frames.deinit(gpa);
+    const id = protocol.custom_challenge;
+    // Board at (0,0) 6x4: input A (0,1) -> wire (1,1) -> port of a nested
+    // custom module "HA" at (2,0) -> output Y (5,1).
+    try tiles.put(gpa, .top(.{ .x = 0, .y = 1 }), challenge.pinTile(id, .input, 0));
+    try tiles.put(gpa, .top(.{ .x = 5, .y = 1 }), challenge.pinTile(id, .output, 0));
+    try tiles.put(gpa, .top(.{ .x = 1, .y = 1 }), .{ .kind = .wire });
+    try tiles.put(gpa, .top(.{ .x = 2, .y = 1 }), .{ .kind = .port, .color = id });
+    try tiles.put(gpa, .top(.{ .x = 3, .y = 1 }), .{ .kind = .port, .color = id, .rot = 1 });
+    try tiles.put(gpa, .top(.{ .x = 4, .y = 1 }), .{ .kind = .wire });
+    var prev: Cell = .{ .x = 0, .y = 1 };
+    for (1..6) |x| {
+        const c: Cell = .{ .x = @intCast(x), .y = 1 };
+        try links.put(gpa, Link.between(.top(prev), .top(c)).?, {});
+        prev = c;
+    }
+    try frames.put(gpa, 2, .{ .uid = 2, .kind = .module, .challenge = id, .anchor = .{ .x = 2, .y = 0 }, .size = .{ .x = 2, .y = 3 }, .name = protocol.makeName("HA").? });
+    try frames.put(gpa, 1, .{ .uid = 1, .kind = .board, .challenge = id, .anchor = .{ .x = 0, .y = 0 }, .size = .{ .x = 6, .y = 4 }, .name = protocol.makeName("WRAP").? });
+    var boards: std.ArrayList(challenge.Board) = .empty;
+    defer boards.deinit(gpa);
+    try challenge.findBoards(gpa, &tiles, &frames, &boards);
+    try testing.expectEqual(@as(usize, 1), boards.items.len);
+    var bp = try capture(gpa, &tiles, &links, &frames, &boards.items[0]);
+    defer bp.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), bp.pins.items.len);
+    try testing.expectEqual(@as(usize, 4), bp.tiles.items.len);
+    try testing.expectEqual(@as(usize, 2), bp.pin_links.items.len);
+    try testing.expectEqual(@as(usize, 1), bp.frames.items.len);
+    const nested = bp.frames.items[0].frame(9, .{ .x = 10, .y = 10 });
+    try testing.expectEqualStrings("HA", nested.nameText());
+    try testing.expectEqual(Cell{ .x = 12, .y = 10 }, nested.anchor);
+
+    const bytes = try bp.encode(gpa);
+    defer gpa.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "BP4\x00"));
+    var back = try Blueprint.decode(gpa, bytes, id);
+    defer back.deinit(gpa);
+    try testing.expectEqualSlices(SubFrame, bp.frames.items, back.frames.items);
+
+    // A bad name in a stored frame is rejected.
+    const bad = try gpa.dupe(u8, bytes);
+    defer gpa.free(bad);
+    const name_at = bytes.len - @sizeOf(SubFrame) + @offsetOf(SubFrame, "name");
+    bad[name_at] = 'a';
+    try testing.expectError(error.BadBlueprint, Blueprint.decode(gpa, bad, id));
+
+    // The same blueprint in format 3: frames without names.
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(gpa);
+    try old.appendSlice(gpa, "BP3\x00");
+    try old.appendSlice(gpa, bytes[4 .. bytes.len - @sizeOf(SubFrame)]);
+    const sf3: SubFrame3 = .{ .anchor = .{ .x = 2, .y = 0 }, .size = .{ .x = 2, .y = 3 }, .challenge = 1 };
+    try old.appendSlice(gpa, std.mem.asBytes(&sf3));
+    var v3 = try Blueprint.decode(gpa, old.items, 1);
+    defer v3.deinit(gpa);
+    try testing.expectEqualSlices(TileOp, bp.tiles.items, v3.tiles.items);
+    try testing.expectEqual(@as(u8, 1), v3.frames.items[0].challenge);
+    const v3f = v3.frames.items[0].frame(0, .{ .x = 0, .y = 0 });
+    try testing.expectEqualStrings("", v3f.nameText());
 }
 
 test "blueprints in the first format load onto a default board" {

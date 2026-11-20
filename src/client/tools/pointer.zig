@@ -13,8 +13,8 @@
 //! - Drag a challenge pin: move it to another cell on its board's border.
 //! - Drag a board's corner handle: resize the board (pins on the right and
 //!   bottom edges follow those edges).
-//! - Right click a challenge pin: remove the board. Right click a pasted
-//!   component: delete it.
+//! - Right click a challenge pin: remove the board (on a custom board,
+//!   remove just that pin). Right click a pasted component: delete it.
 //! Moves snap to cells and keep connections inside the moved group; links to
 //! anything left behind are dropped. See selection.zig.
 const std = @import("std");

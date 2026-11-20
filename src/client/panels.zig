@@ -1,16 +1,18 @@
 //! Side panels, separate from the toolbar:
 //! - Challenges (top right): every challenge, with a check mark once solved.
-//!   Only one is up at a time. Drag one onto the canvas to place its board
-//!   (replacing the current one); click to place it in view, or to jump to
-//!   it if it's the one already up. The active row has a close button that
-//!   removes the board.
-//!   Once a challenge has a saved component, its active row also has a SAVE
-//!   button, live only when the board's last PLAY run passed, the circuit
-//!   is unchanged since, and it differs from what's saved (see
-//!   `Editor.passedLastRun`). The row's score is from that last run too.
-//! - Components (top left): a copy of your passing circuit for each solved
-//!   challenge. Drag one onto the canvas (or click) to paste it. EDIT opens
-//!   it on its challenge board to change it (then SAVE).
+//!   Only one board is up at a time. Drag one onto the canvas to place its
+//!   board (replacing the current one); click to place it in view, or to
+//!   jump to it if it's the one already up. The active row has a close
+//!   button that removes the board, and a SAVE button: grey while the board
+//!   fails, green when it passes and isn't saved yet (nothing is saved until
+//!   it's clicked) or differs from what's saved, SAVED when it matches.
+//! - Components (top left): what you saved. One row per challenge
+//!   component, then your custom components. Drag one onto the canvas (or
+//!   click) to paste it. EDIT opens it on its board to change it (then
+//!   SAVE). Custom rows also have a delete button (click twice: X, then
+//!   DEL). NEW in the title puts up a custom board; while one is up, the
+//!   panel's first rows are its controls: the name (click, then type) and
+//!   +IN / +OUT (add a pin), SAVE and X (close the board).
 //! Input handling lives in Editor (see `ui_drag`); this file does layout,
 //! hit testing and drawing.
 const std = @import("std");
@@ -19,12 +21,16 @@ const gpu = @import("gpu.zig");
 const font = @import("font.zig");
 const theme = @import("theme.zig");
 const challenge = @import("challenge.zig");
+const custom = @import("custom.zig");
+const protocol = @import("shared").protocol;
 
 pub const Item = union(enum) {
     /// Index into `challenge.list`.
     challenge: u8,
-    /// A solved challenge's blueprint (same index).
+    /// A saved challenge component (same index).
     component: u8,
+    /// A custom component (index into `Editor.customs`).
+    custom: u8,
 };
 
 const Side = enum { left, right };
@@ -68,32 +74,65 @@ fn challenges(ed: *const Editor) Layout {
     return layout(ed, .right, challenge.list.len);
 }
 
-fn unlockedCount(ed: *const Editor) usize {
-    var n: usize = 0;
-    for (ed.blueprints) |bp| n += @intFromBool(bp != null);
-    return n;
+/// A row of the components panel.
+const CompRow = union(enum) {
+    /// The custom board's name.
+    name_field,
+    /// +IN +OUT ... SAVE X for the custom board.
+    controls,
+    /// A challenge component (challenge id).
+    component: u8,
+    /// A custom component (index into `Editor.customs`).
+    custom: u8,
+    hint: []const u8,
+};
+
+const max_comp_rows = 3 + challenge.list.len + custom.max_count;
+
+const CompRows = struct {
+    rows: [max_comp_rows]CompRow = undefined,
+    len: usize = 0,
+
+    fn add(r: *CompRows, row: CompRow) void {
+        r.rows[r.len] = row;
+        r.len += 1;
+    }
+
+    fn slice(r: *const CompRows) []const CompRow {
+        return r.rows[0..r.len];
+    }
+};
+
+fn compRows(ed: *const Editor) CompRows {
+    var r: CompRows = .{};
+    if (ed.activeCustom() != null) {
+        r.add(.name_field);
+        r.add(.controls);
+    }
+    const first = r.len;
+    for (ed.blueprints, 0..) |bp, id| if (bp != null) r.add(.{ .component = @intCast(id) });
+    for (ed.customs.items, 0..) |_, i| r.add(.{ .custom = @intCast(i) });
+    if (r.len == first) {
+        r.add(.{ .hint = "SAVE A SOLVED" });
+        r.add(.{ .hint = "CHALLENGE OR" });
+        r.add(.{ .hint = "CLICK NEW" });
+    }
+    return r;
 }
 
-/// The challenge id of the `row`-th unlocked component.
-fn unlocked(ed: *const Editor, row: usize) ?u8 {
-    var n: usize = 0;
-    for (ed.blueprints, 0..) |bp, id| if (bp != null) {
-        if (n == row) return @intCast(id);
-        n += 1;
-    };
-    return null;
-}
-
-fn components(ed: *const Editor) Layout {
-    // With nothing unlocked yet, two rows of hint text.
-    const n = unlockedCount(ed);
-    return layout(ed, .left, if (n == 0) 2 else n);
+fn components(ed: *const Editor, rows: usize) Layout {
+    return layout(ed, .left, rows);
 }
 
 /// A button at the right end of row `i`: x, y, w, h (screen px).
 /// `right` = gap between the panel's right edge and the button.
 fn rowButton(l: Layout, i: usize, right: f32, w: f32, d: f32) [4]f32 {
     return .{ l.x + l.w - right - w, l.rowY(i) + @round(3 * d), w, l.row - @round(6 * d) };
+}
+
+/// A button at `left` px from the panel's left edge in row `i`.
+fn leftButton(l: Layout, i: usize, left: f32, w: f32, d: f32) [4]f32 {
+    return .{ l.x + left, l.rowY(i) + @round(3 * d), w, l.row - @round(6 * d) };
 }
 
 fn textButtonWidth(l: Layout, label: []const u8, d: f32) f32 {
@@ -113,9 +152,35 @@ fn editButton(l: Layout, i: usize, d: f32) [4]f32 {
     return rowButton(l, i, @round(6 * d), textButtonWidth(l, "EDIT", d), d);
 }
 
+/// Custom rows: delete at the right end, EDIT left of it.
+fn deleteButton(l: Layout, i: usize, d: f32) [4]f32 {
+    return rowButton(l, i, @round(6 * d), textButtonWidth(l, "DEL", d), d);
+}
+
+fn customEditButton(l: Layout, i: usize, d: f32) [4]f32 {
+    const del = deleteButton(l, i, d);
+    return rowButton(l, i, @round(10 * d) + del[2], textButtonWidth(l, "EDIT", d), d);
+}
+
+fn addInButton(l: Layout, i: usize, d: f32) [4]f32 {
+    return leftButton(l, i, l.pad, textButtonWidth(l, "+IN", d), d);
+}
+
+fn addOutButton(l: Layout, i: usize, d: f32) [4]f32 {
+    const in = addInButton(l, i, d);
+    return leftButton(l, i, l.pad + in[2] + @round(4 * d), textButtonWidth(l, "+OUT", d), d);
+}
+
+/// NEW, at the right end of the components panel's title.
+fn newButton(l: Layout, d: f32) [4]f32 {
+    const w = textButtonWidth(l, "NEW", d);
+    return .{ l.x + l.w - @round(6 * d) - w, l.y + @round(4 * d), w, l.title_h - @round(8 * d) };
+}
+
 /// The challenge that's up, if any.
 fn activeChallenge(ed: *const Editor) ?u8 {
-    return if (ed.boards.items.len > 0) ed.boards.items[0].id else null;
+    const b = ed.activeBoard() orelse return null;
+    return if (b.isCustom()) null else b.id;
 }
 
 fn inRect(sx: f32, sy: f32, x: f32, y: f32, w: f32, h: f32) bool {
@@ -135,19 +200,38 @@ pub fn hit(ed: *const Editor, sx: f32, sy: f32) ?Editor.UiHit {
             const id: u8 = @intCast(i);
             if (activeChallenge(ed) == id) {
                 if (inButton(sx, sy, closeButton(c, i, d))) return .close_challenge;
-                if (ed.blueprints[id] != null and inButton(sx, sy, saveButton(c, i, d))) return .save_challenge;
+                if (inButton(sx, sy, saveButton(c, i, d))) return .save_challenge;
             }
             return .{ .item = .{ .challenge = id } };
         }
         return .panel;
     }
-    const p = components(ed);
+    const rows = compRows(ed);
+    const p = components(ed, rows.len);
     if (inRect(sx, sy, p.x, p.y, p.w, p.height())) {
-        for (0..p.rows) |i| {
-            const id = unlocked(ed, i) orelse break;
+        if (inButton(sx, sy, newButton(p, d))) return .new_custom;
+        for (rows.slice(), 0..) |row, i| {
             if (!inRect(sx, sy, p.x, p.rowY(i), p.w, p.row)) continue;
-            if (inButton(sx, sy, editButton(p, i, d))) return .{ .edit_component = id };
-            return .{ .item = .{ .component = id } };
+            switch (row) {
+                .name_field => return .custom_name,
+                .controls => {
+                    if (inButton(sx, sy, addInButton(p, i, d))) return .{ .add_pin = .input };
+                    if (inButton(sx, sy, addOutButton(p, i, d))) return .{ .add_pin = .output };
+                    if (inButton(sx, sy, closeButton(p, i, d))) return .close_challenge;
+                    if (inButton(sx, sy, saveButton(p, i, d))) return .save_challenge;
+                },
+                .component => |id| {
+                    if (inButton(sx, sy, editButton(p, i, d))) return .{ .edit_component = id };
+                    return .{ .item = .{ .component = id } };
+                },
+                .custom => |k| {
+                    if (inButton(sx, sy, deleteButton(p, i, d))) return .{ .delete_custom = k };
+                    if (inButton(sx, sy, customEditButton(p, i, d))) return .{ .edit_custom = k };
+                    return .{ .item = .{ .custom = k } };
+                },
+                .hint => {},
+            }
+            return .panel;
         }
         return .panel;
     }
@@ -189,6 +273,21 @@ fn hovering(ed: *const Editor, h: Editor.UiHit) bool {
     return if (ed.toolbar_hover) |cur| std.meta.eql(cur, h) else false;
 }
 
+/// SAVE / SAVED for the board that's up: green when there's something to
+/// save (`new`: nothing saved yet; `unsaved`: changed), grey otherwise.
+fn drawSave(ed: *const Editor, b: *gpu.Batch, l: Layout, r: [4]f32, d: f32) void {
+    switch (ed.save_state) {
+        .new, .unsaved => drawButton(b, l, r, "SAVE", theme.toggle_on, hovering(ed, .save_challenge), d),
+        .saved => drawButton(b, l, r, "SAVED", theme.overlay0, false, d),
+        .failing, .none => drawButton(b, l, r, "SAVE", theme.surface1, false, d),
+    }
+}
+
+fn drawClose(ed: *const Editor, b: *gpu.Batch, l: Layout, r: [4]f32, d: f32) void {
+    const h = hovering(ed, .close_challenge);
+    drawButton(b, l, r, "X", if (h) theme.red else theme.overlay0, h, d);
+}
+
 pub fn draw(ed: *const Editor, b: *gpu.Batch) void {
     const d = ed.dpr();
 
@@ -212,39 +311,75 @@ pub fn draw(ed: *const Editor, b: *gpu.Batch) void {
             drawRow(ed, b, c, i, .{ .challenge = id }, ch.name, theme.text, right, right_color, 0);
             continue;
         }
-        // The challenge that's up: accent name, a close button, and once it
-        // has a saved component, a save button (live only when the board
-        // passes and differs from what's saved).
+        // The challenge that's up: accent name, a close button and a save
+        // button (live only when the board passes and isn't saved as is).
         const close = closeButton(c, i, d);
-        var inset = close[2] + @round(4 * d);
-        drawButton(b, c, close, "X", if (hovering(ed, .close_challenge)) theme.red else theme.overlay0, hovering(ed, .close_challenge), d);
-        if (ed.blueprints[i] != null) {
-            const save = saveButton(c, i, d);
-            inset += save[2] + @round(4 * d);
-            switch (ed.save_state) {
-                .unsaved => drawButton(b, c, save, "SAVE", theme.toggle_on, hovering(ed, .save_challenge), d),
-                .saved => drawButton(b, c, save, "SAVED", theme.overlay0, false, d),
-                .failing, .none => drawButton(b, c, save, "SAVE", theme.surface1, false, d),
-            }
-        }
-        drawRow(ed, b, c, i, .{ .challenge = id }, ch.name, theme.accent, right, right_color, inset);
+        const save = saveButton(c, i, d);
+        drawClose(ed, b, c, close, d);
+        drawSave(ed, b, c, save, d);
+        drawRow(ed, b, c, i, .{ .challenge = id }, ch.name, theme.accent, right, right_color, close[2] + save[2] + @round(8 * d));
     }
 
-    const p = components(ed);
+    const rows = compRows(ed);
+    const p = components(ed, rows.len);
     drawPanel(b, p, "COMPONENTS", d);
-    if (unlockedCount(ed) == 0) {
-        drawRow(ed, b, p, 0, null, "SOLVE A", theme.overlay0, "", 0, 0);
-        drawRow(ed, b, p, 1, null, "CHALLENGE", theme.overlay0, "", 0, 0);
-        return;
-    }
-    for (0..p.rows) |row| {
-        const id = unlocked(ed, row) orelse break;
-        var buf: [16]u8 = undefined;
-        const gates = std.fmt.bufPrint(&buf, "{d}N", .{ed.blueprints[id].?.gates()}) catch "";
-        const edit = editButton(p, row, d);
-        const editing = activeChallenge(ed) == id;
-        drawRow(ed, b, p, row, .{ .component = id }, challenge.list[id].name, if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + @round(4 * d));
-        const h = hovering(ed, .{ .edit_component = id });
-        drawButton(b, p, edit, "EDIT", if (h) theme.accent else theme.subtext, h, d);
-    }
+    const new = newButton(p, d);
+    const new_h = hovering(ed, .new_custom);
+    drawButton(b, p, new, "NEW", if (new_h) theme.accent else theme.subtext, new_h, d);
+    for (rows.slice(), 0..) |row, i| switch (row) {
+        .hint => |text| drawRow(ed, b, p, i, null, text, theme.overlay0, "", 0, 0),
+        .name_field => {
+            const board = ed.activeCustom().?;
+            var buf: [16]u8 = undefined;
+            const name = protocol.nameSlice(&board.name);
+            const text = if (name.len == 0 and !ed.name_focus)
+                "NAME: CLICK HERE"
+            else
+                std.fmt.bufPrint(&buf, "NAME: {s}", .{name}) catch "";
+            const color = if (ed.name_focus) theme.accent else if (name.len == 0) theme.overlay0 else theme.text;
+            drawRow(ed, b, p, i, null, text, color, "", 0, 0);
+            if (ed.name_focus) {
+                // Text cursor: a bar after the name.
+                const x = p.pad + @round(4 * d) + font.width(text, p.cell) + p.cell;
+                const y = @round((p.row - font.height(p.cell)) / 2);
+                b.rect(.{ .screen = .{ p.x, p.rowY(i) } }, .{ x, y }, .{ p.cell, font.height(p.cell) }, 0, theme.accent);
+            }
+        },
+        .controls => {
+            inline for (.{ challenge.PinKind.input, challenge.PinKind.output }) |kind| {
+                const r = if (kind == .input) addInButton(p, i, d) else addOutButton(p, i, d);
+                const label = if (kind == .input) "+IN" else "+OUT";
+                const h = hovering(ed, .{ .add_pin = kind });
+                drawButton(b, p, r, label, if (!ed.canAddPin(kind)) theme.surface1 else if (h) theme.accent else theme.subtext, h, d);
+            }
+            drawClose(ed, b, p, closeButton(p, i, d), d);
+            drawSave(ed, b, p, saveButton(p, i, d), d);
+        },
+        .component => |id| {
+            var buf: [16]u8 = undefined;
+            const gates = std.fmt.bufPrint(&buf, "{d}N", .{ed.blueprints[id].?.gates()}) catch "";
+            const edit = editButton(p, i, d);
+            const editing = activeChallenge(ed) == id;
+            drawRow(ed, b, p, i, .{ .component = id }, challenge.list[id].name, if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + @round(4 * d));
+            const h = hovering(ed, .{ .edit_component = id });
+            drawButton(b, p, edit, "EDIT", if (h) theme.accent else theme.subtext, h, d);
+        },
+        .custom => |k| {
+            const cc = &ed.customs.items[k];
+            var buf: [16]u8 = undefined;
+            const gates = std.fmt.bufPrint(&buf, "{d}N", .{cc.bp.gates()}) catch "";
+            const del = deleteButton(p, i, d);
+            const edit = customEditButton(p, i, d);
+            const editing = if (ed.activeCustom()) |board| std.mem.eql(u8, protocol.nameSlice(&board.name), cc.nameText()) else false;
+            drawRow(ed, b, p, i, .{ .custom = k }, cc.nameText(), if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + del[2] + @round(8 * d));
+            const eh = hovering(ed, .{ .edit_custom = k });
+            drawButton(b, p, edit, "EDIT", if (eh) theme.accent else theme.subtext, eh, d);
+            const dh = hovering(ed, .{ .delete_custom = k });
+            if (ed.pending_delete == k) {
+                drawButton(b, p, del, "DEL", theme.red, true, d);
+            } else {
+                drawButton(b, p, del, "X", if (dh) theme.red else theme.overlay0, dh, d);
+            }
+        },
+    };
 }
