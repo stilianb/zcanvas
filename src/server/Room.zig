@@ -171,6 +171,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
             const valid = validTileOp(op) orelse return error.BadMessage;
             const node = valid.node;
             const tile = valid.tile;
+            if (!tileAllowed(node, room.tiles.get(node), tile, room.frames.values(), client.id)) return error.BadMessage;
             const changed = if (tile.kind == .none) blk: {
                 if (!room.tiles.swapRemove(node)) break :blk false;
                 // Every replica drops the touching links itself on removal.
@@ -216,6 +217,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
         .frame => {
             const op = protocol.read(protocol.FrameOp, data[1..]) orelse return error.BadMessage;
             const f = validFrame(op.frame) orelse return error.BadMessage;
+            if (!frameAllowed(room.frames.get(f.uid), f, client.id)) return error.BadMessage;
             const changed = if (op.on != 0) blk: {
                 const gop = try room.frames.getOrPut(room.gpa, f.uid);
                 if (!gop.found_existing and room.frames.count() > max_frames) {
@@ -309,6 +311,64 @@ pub fn validFrame(frame: protocol.Frame) ?protocol.Frame {
     if (!f.nameOk()) return null;
     if (f.size.x < 1 or f.size.y < 1 or f.size.x > protocol.max_frame_size or f.size.y > protocol.max_frame_size) return null;
     return f;
+}
+
+/// Whether user `user` owns the frame with this uid (`user_id << 16 | counter`).
+pub fn ownsBoard(uid: u32, user: u32) bool {
+    return uid >> 16 == user;
+}
+
+/// Whether `cell` lies on the border of `board`'s rectangle. Computed in i64
+/// so an anchor near the i32 limit cannot overflow.
+pub fn onBorder(board: protocol.Frame, cell: protocol.Cell) bool {
+    const x0: i64 = board.anchor.x;
+    const y0: i64 = board.anchor.y;
+    const x1 = x0 + board.size.x - 1;
+    const y1 = y0 + board.size.y - 1;
+    const x: i64 = cell.x;
+    const y: i64 = cell.y;
+    if (x < x0 or x > x1 or y < y0 or y > y1) return false;
+    return x == x0 or y == y0 or x == x1 or y == y1;
+}
+
+/// Whether a pin at `cell` may be placed by `user`: the cell must be on the
+/// border of a board that `user` owns.
+pub fn pinAllowed(boards: []const protocol.Frame, cell: protocol.Cell, user: u32) bool {
+    for (boards) |b| {
+        if (b.kind == .board and ownsBoard(b.uid, user) and onBorder(b, cell)) return true;
+    }
+    return false;
+}
+
+fn isPin(kind: protocol.TileKind) bool {
+    return kind == .input or kind == .output;
+}
+
+/// The flip exception: an existing input pin changed only in `on`.
+pub fn isFlip(old: protocol.Tile, new: protocol.Tile) bool {
+    return old.kind == .input and new.kind == .input and old.part == new.part and old.color == new.color;
+}
+
+/// Whether `user` may change the node at `node` from `old` (null = empty)
+/// to `new`. Pins need a board of the user's around them; wires and other
+/// tiles are shared, except that they may not replace a pin.
+pub fn tileAllowed(node: protocol.Node, old: ?protocol.Tile, new: protocol.Tile, frames: []const protocol.Frame, user: u32) bool {
+    const old_pin = if (old) |t| isPin(t.kind) else false;
+    if (!isPin(new.kind) and !old_pin) return true;
+    if (old) |t| if (isFlip(t, new)) return true;
+    return pinAllowed(frames, node.cell, user);
+}
+
+/// Whether `user` may apply a frame op. `stored` is the existing frame with
+/// the same uid, if any. Boards are owned by their creator: creating,
+/// changing or removing one needs `ownsBoard` on the stored uid, and an
+/// existing frame may not change kind or owner. Modules are shared.
+pub fn frameAllowed(stored: ?protocol.Frame, incoming: protocol.Frame, user: u32) bool {
+    if (stored) |s| {
+        if (s.kind != incoming.kind or s.uid >> 16 != incoming.uid >> 16) return false;
+        return s.kind != .board or ownsBoard(s.uid, user);
+    }
+    return incoming.kind != .board or ownsBoard(incoming.uid, user);
 }
 
 /// A copy of the persistent state (tiles, links, frames), owned by the
@@ -458,4 +518,101 @@ pub fn tick(room: *Room) Io.Cancelable!void {
         buf.appendSlice(room.gpa, std.mem.sliceAsBytes(room.cursors.values())) catch continue;
         room.broadcastLocked(buf.items, null);
     }
+}
+
+const testing = std.testing;
+
+fn testBoard(owner: u32, n: u32, anchor: protocol.Cell, size: protocol.Cell) protocol.Frame {
+    return .{ .uid = owner << 16 | n, .kind = .board, .challenge = 0, .anchor = anchor, .size = size };
+}
+
+test "ownsBoard compares the uid's owner" {
+    try testing.expect(ownsBoard(3 << 16 | 7, 3));
+    try testing.expect(!ownsBoard(3 << 16 | 7, 4));
+    try testing.expect(!ownsBoard(7, 3));
+}
+
+test "pinAllowed: own board border, interior, foreign and no board" {
+    const own = [_]protocol.Frame{testBoard(1, 1, .{ .x = 0, .y = 0 }, .{ .x = 5, .y = 4 })};
+    const at = struct {
+        fn c(x: i32, y: i32) protocol.Cell {
+            return .{ .x = x, .y = y };
+        }
+    }.c;
+    try testing.expect(pinAllowed(&own, at(0, 2), 1)); // left edge
+    try testing.expect(pinAllowed(&own, at(4, 3), 1)); // bottom-right corner
+    try testing.expect(!pinAllowed(&own, at(2, 2), 1)); // interior
+    try testing.expect(!pinAllowed(&own, at(5, 2), 1)); // just outside
+    try testing.expect(!pinAllowed(&own, at(0, 2), 2)); // not the owner
+    try testing.expect(!pinAllowed(&.{}, at(0, 0), 1)); // no board
+    // A module frame's border is not a board border.
+    var module = own[0];
+    module.uid = 1 << 16 | 2;
+    module.kind = .module;
+    try testing.expect(!pinAllowed(&.{module}, at(0, 2), 1));
+}
+
+test "onBorder does not overflow near the i32 limit" {
+    const b = testBoard(1, 1, .{ .x = std.math.maxInt(i32), .y = std.math.maxInt(i32) }, .{ .x = 64, .y = 64 });
+    try testing.expect(onBorder(b, .{ .x = std.math.maxInt(i32), .y = std.math.maxInt(i32) }));
+    try testing.expect(!onBorder(b, .{ .x = std.math.minInt(i32), .y = 0 }));
+}
+
+test "tileAllowed: pins need a border of your own board; flip is open" {
+    const frames = [_]protocol.Frame{testBoard(1, 1, .{ .x = 0, .y = 0 }, .{ .x = 5, .y = 5 })};
+    const edge: protocol.Node = .top(.{ .x = 0, .y = 2 });
+    const inner: protocol.Node = .top(.{ .x = 2, .y = 2 });
+    const pin: protocol.Tile = .{ .kind = .input, .on = 0, .part = 1, .color = 3 };
+    const none: protocol.Tile = .{ .kind = .none };
+    const wire: protocol.Tile = .{ .kind = .wire, .color = 2 };
+
+    // Own board: place, delete, replace.
+    try testing.expect(tileAllowed(edge, null, pin, &frames, 1));
+    try testing.expect(tileAllowed(edge, pin, none, &frames, 1));
+    // Foreign user: no create, delete or replacement on the border.
+    try testing.expect(!tileAllowed(edge, null, pin, &frames, 2));
+    try testing.expect(!tileAllowed(edge, pin, none, &frames, 2));
+    try testing.expect(!tileAllowed(edge, pin, wire, &frames, 2));
+    // No board at all, and interior cells of one's own board.
+    try testing.expect(!tileAllowed(edge, null, pin, &.{}, 1));
+    try testing.expect(!tileAllowed(inner, null, pin, &frames, 1));
+    // Ordinary tiles are shared, even on a border.
+    try testing.expect(tileAllowed(edge, null, wire, &frames, 2));
+    try testing.expect(tileAllowed(edge, wire, none, &frames, 2));
+    // Clearing an empty cell is a no-op.
+    try testing.expect(tileAllowed(inner, null, none, &frames, 2));
+
+    // Flip: anyone may toggle an existing input pin's `on`.
+    const flipped: protocol.Tile = .{ .kind = .input, .on = 1, .part = 1, .color = 3 };
+    try testing.expect(tileAllowed(edge, pin, flipped, &frames, 2));
+    // Changing part or color is not a flip.
+    try testing.expect(!tileAllowed(edge, pin, .{ .kind = .input, .on = 1, .part = 2, .color = 3 }, &frames, 2));
+    try testing.expect(!tileAllowed(edge, pin, .{ .kind = .input, .on = 1, .part = 1, .color = 4 }, &frames, 2));
+    // Output pins cannot be flipped.
+    const out: protocol.Tile = .{ .kind = .output, .part = 1, .color = 3 };
+    try testing.expect(!tileAllowed(edge, out, .{ .kind = .output, .part = 1, .color = 3 }, &frames, 2));
+}
+
+test "frameAllowed: boards are owned, kinds and owners are fixed, modules are shared" {
+    const board = testBoard(1, 1, .{ .x = 0, .y = 0 }, .{ .x = 3, .y = 3 });
+    var module = board;
+    module.kind = .module;
+
+    // Creating, moving and removing your own board.
+    try testing.expect(frameAllowed(null, board, 1));
+    try testing.expect(frameAllowed(board, board, 1));
+    // Someone else's board: create, move or remove are all refused.
+    try testing.expect(!frameAllowed(null, testBoard(1, 1, .{ .x = 9, .y = 9 }, .{ .x = 3, .y = 3 }), 2));
+    try testing.expect(!frameAllowed(board, board, 2));
+    var removed = board;
+    removed.size = .{ .x = 3, .y = 3 };
+    try testing.expect(!frameAllowed(board, removed, 2));
+    // Changing kind: board -> module and module -> board are refused.
+    try testing.expect(!frameAllowed(board, module, 1));
+    try testing.expect(!frameAllowed(module, board, 1));
+    // Changing the owner bits of an existing frame is refused.
+    try testing.expect(!frameAllowed(board, testBoard(2, 1, .{ .x = 0, .y = 0 }, .{ .x = 3, .y = 3 }), 1));
+    // Modules: anyone may create, move or delete.
+    try testing.expect(frameAllowed(null, module, 2));
+    try testing.expect(frameAllowed(module, module, 2));
 }
