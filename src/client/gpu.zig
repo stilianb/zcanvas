@@ -570,17 +570,17 @@ pub const sprite_vs =
     \\      s1 = w_inner - t * pad;
     \\    } else {
     \\      bool under = (a_param & 512u) != 0u;
-    \\      float half = cell * 0.5;
-    \\      float gap = under ? min(1.6 * wpx, 0.5 * half * scale) / scale : 0.0;
+    \\      float hcell = cell * 0.5;
+    \\      float gap = under ? min(1.6 * wpx, 0.5 * hcell * scale) / scale : 0.0;
     \\      bool linked = (a_param & 4u) != 0u;
-    \\      float reach = linked ? half : half * (under ? 0.85 : 0.55);
+    \\      float reach = linked ? hcell : hcell * (under ? 0.85 : 0.55);
     \\      vec2 dir = vec2(0.0);
     \\      uint di = a_param & 3u;
     \\      if (di == 0u) dir = vec2(0.0, -1.0);
     \\      else if (di == 1u) dir = vec2(1.0, 0.0);
     \\      else if (di == 2u) dir = vec2(0.0, 1.0);
     \\      else dir = vec2(-1.0, 0.0);
-    \\      vec2 c = a_p0 + vec2(half);
+    \\      vec2 c = a_p0 + vec2(hcell);
     \\      vec2 start = c + dir * gap;
     \\      vec2 endp = c + dir * reach;
     \\      vec2 n = vec2(-dir.y, dir.x);
