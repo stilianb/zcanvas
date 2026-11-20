@@ -80,19 +80,25 @@ fn overlaps(a: frame_mod.Frame, anchor: Cell, size: Cell) bool {
 }
 
 /// Whether the copy can be pasted with its top-left at `origin`: every
-/// copied tile lands on an empty cell (both layers), and every copied module
-/// lands on cells with no tiles and no other module (so it doesn't swallow
-/// what's already there).
+/// copied tile lands on an empty cell (both layers) outside existing modules
+/// (their interiors are locked), and every copied module lands on cells with
+/// no tiles and no other module (so it doesn't swallow what's already
+/// there).
 pub fn fits(w: selection.World, bp: *const Blueprint, origin: Cell) bool {
     if (!bp.fits(w.tiles, origin, false)) return false;
-    for (bp.frames.items) |sf| {
-        const anchor = blueprint.shift(sf.anchor, origin);
-        for (w.frames.values()) |f| {
-            if (f.kind == .module and overlaps(f, anchor, sf.size)) return false;
-        }
-        const box: frame_mod.Frame = .{ .uid = 0, .kind = .module, .challenge = 0, .anchor = anchor, .size = sf.size };
-        for (w.tiles.keys()) |n| if (frame_mod.contains(box, n.cell)) return false;
+    for (bp.tiles.items) |op| if (frame_mod.moduleAt(w.frames, blueprint.shift(op.node.cell, origin)) != null) return false;
+    for (bp.frames.items) |sf| if (!moduleFits(w, blueprint.shift(sf.anchor, origin), sf.size)) return false;
+    return true;
+}
+
+/// Whether a module can go at `anchor`: no tiles in its area, and no other
+/// module overlapping it.
+pub fn moduleFits(w: selection.World, anchor: Cell, size: Cell) bool {
+    for (w.frames.values()) |f| {
+        if (f.kind == .module and overlaps(f, anchor, size)) return false;
     }
+    const box: frame_mod.Frame = .{ .uid = 0, .kind = .module, .challenge = 0, .anchor = anchor, .size = size };
+    for (w.tiles.keys()) |n| if (frame_mod.contains(box, n.cell)) return false;
     return true;
 }
 

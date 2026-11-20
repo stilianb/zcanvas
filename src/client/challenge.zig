@@ -369,6 +369,19 @@ fn customBoard(tiles: *const circuit.Tiles, f: protocol.Frame) Board {
     return b;
 }
 
+/// The first output pin with no link at all, if any. PLAY refuses to run
+/// then: an unwired output reads 0, which would pass rows by accident.
+pub fn unwiredOutput(links: *const circuit.Links, board: *const Board) ?usize {
+    for (0..board.outputCount()) |j| {
+        const n: Node = .top(board.pinCell(.output, j));
+        const linked = for (protocol.Link.aroundNode(n)) |l| {
+            if (links.contains(l)) break true;
+        } else false;
+        if (!linked) return j;
+    }
+    return null;
+}
+
 /// Run the board's truth table against the circuit, filling `board.got`.
 /// Tile states are changed temporarily and restored before returning.
 pub fn check(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *Board) !void {
@@ -573,6 +586,19 @@ test "an empty board fails every row that expects a 1" {
     const b = try f.checkOnly();
     try testing.expectEqual(@as(usize, 3), b.passed());
     try testing.expect(!b.solved());
+}
+
+test "an output with no link is reported as not wired" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    const a: Cell = .{ .x = 0, .y = 0 };
+    try f.board(a, 0); // NOT
+    const b = try f.checkOnly();
+    try testing.expectEqual(@as(?usize, 0), unwiredOutput(&f.links, &b));
+    // A wire into the output counts, wherever it leads.
+    const out = defaultPinCell(a, get(0).?, .output, 0);
+    try f.line(.{ .x = out.x - 2, .y = out.y }, out);
+    try testing.expectEqual(@as(?usize, null), unwiredOutput(&f.links, &b));
 }
 
 test "NOT from one NAND with tied inputs" {

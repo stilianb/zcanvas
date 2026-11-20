@@ -132,15 +132,122 @@ pub fn prune(w: World, sel: *Selection) void {
     }
 }
 
-/// Whether moving the selection by `d` lands only on free (or vacated) cells.
+/// Whether moving the selection by `d` lands only on free (or vacated) cells
+/// (see `canApply`).
 pub fn canMove(w: World, sel: *const Selection, d: Cell) bool {
+    return canApply(w, sel, .shift(d));
+}
+
+/// Whether `c` lies inside a module that isn't selected (whose interior
+/// mustn't change).
+fn lockedFor(w: World, sel: *const Selection, c: Cell) bool {
+    const m = frame_mod.moduleAt(w.frames, c) orelse return false;
+    return !sel.frames.contains(m.uid);
+}
+
+/// Whether the selection can be moved / turned by `t`: every tile lands on
+/// a free (or vacated) cell outside other modules, and every moved module's
+/// area holds nothing but the selection and overlaps no other module.
+pub fn canApply(w: World, sel: *const Selection, t: Transform) bool {
     for (sel.cells.keys()) |c| {
         if (!occupied(w.tiles, c)) continue;
-        const to = shifted(c, d);
+        const to = t.cell(c);
+        if (lockedFor(w, sel, to)) return false;
         if (sel.cells.contains(to)) continue;
         if (occupied(w.tiles, to)) return false;
     }
+    for (sel.frames.keys()) |uid| {
+        const f = t.frame(w.frames.get(uid) orelse continue);
+        for (w.frames.values()) |o| {
+            if (o.kind != .module or sel.frames.contains(o.uid)) continue;
+            const overlaps = o.anchor.x < f.anchor.x + f.size.x and f.anchor.x < o.anchor.x + o.size.x and
+                o.anchor.y < f.anchor.y + f.size.y and f.anchor.y < o.anchor.y + o.size.y;
+            if (overlaps) return false;
+        }
+        for (w.tiles.keys()) |n| {
+            if (frame_mod.contains(f, n.cell) and !sel.cells.contains(n.cell)) return false;
+        }
+    }
     return true;
+}
+
+/// A move or a quarter turn of the selection, as a map on cells: turn the
+/// box `lo`/`size` about its center (when `turn` != 0), then shift by `d`.
+pub const Transform = struct {
+    d: Cell = .{ .x = 0, .y = 0 },
+    /// 1 = clockwise, -1 = counter-clockwise, 0 = no turn.
+    turn: i8 = 0,
+    lo: Cell = .{ .x = 0, .y = 0 },
+    size: Cell = .{ .x = 1, .y = 1 },
+
+    pub fn shift(d: Cell) Transform {
+        return .{ .d = d };
+    }
+
+    /// Top-left of the turned box: the same center, rounded toward the old
+    /// top-left, so turns undo each other and four make a full circle.
+    fn turnedLo(t: Transform) Cell {
+        return .{ .x = t.lo.x + @divTrunc(t.size.x - t.size.y, 2), .y = t.lo.y + @divTrunc(t.size.y - t.size.x, 2) };
+    }
+
+    pub fn cell(t: Transform, c: Cell) Cell {
+        if (t.turn == 0) return shifted(c, t.d);
+        const dx = c.x - t.lo.x;
+        const dy = c.y - t.lo.y;
+        const o = t.turnedLo();
+        const r: Cell = if (t.turn > 0)
+            .{ .x = o.x + t.size.y - 1 - dy, .y = o.y + dx }
+        else
+            .{ .x = o.x + dy, .y = o.y + t.size.x - 1 - dx };
+        return shifted(r, t.d);
+    }
+
+    pub fn node(t: Transform, n: Node) Node {
+        return .{ .cell = t.cell(n.cell), .layer = n.layer };
+    }
+
+    pub fn link(t: Transform, l: Link) Link {
+        const e = l.ends();
+        return Link.between(t.node(e[0]), t.node(e[1])).?;
+    }
+
+    /// Gates turn with the cells they cover (a gate's parts keep their
+    /// numbers; `rot` says where each one sits).
+    pub fn tile(t: Transform, tl: Tile) Tile {
+        var out = tl;
+        if (tl.kind == .nand and t.turn != 0) out.rot = @as(u8, gate.rotOf(tl) +% @as(gate.Rot, if (t.turn > 0) 1 else 3));
+        return out;
+    }
+
+    pub fn frame(t: Transform, f: frame_mod.Frame) frame_mod.Frame {
+        var out = f;
+        const a = t.cell(f.anchor);
+        const b = t.cell(.{ .x = f.anchor.x + f.size.x - 1, .y = f.anchor.y + f.size.y - 1 });
+        out.anchor = .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y) };
+        if (t.turn != 0) out.size = .{ .x = f.size.y, .y = f.size.x };
+        return out;
+    }
+};
+
+/// A quarter turn (`dir` 1 = clockwise, -1 = counter-clockwise) of the
+/// selection about the center of its bounding box (null if it's empty).
+pub fn rotation(w: World, sel: *const Selection, dir: i8) ?Transform {
+    var lo: Cell = .{ .x = std.math.maxInt(i32), .y = std.math.maxInt(i32) };
+    var hi: Cell = .{ .x = std.math.minInt(i32), .y = std.math.minInt(i32) };
+    var any = false;
+    for (sel.cells.keys()) |c| {
+        if (!occupied(w.tiles, c)) continue;
+        any = true;
+        lo = .{ .x = @min(lo.x, c.x), .y = @min(lo.y, c.y) };
+        hi = .{ .x = @max(hi.x, c.x), .y = @max(hi.y, c.y) };
+    }
+    for (sel.frames.keys()) |uid| if (w.frames.get(uid)) |f| {
+        any = true;
+        lo = .{ .x = @min(lo.x, f.anchor.x), .y = @min(lo.y, f.anchor.y) };
+        hi = .{ .x = @max(hi.x, f.anchor.x + f.size.x - 1), .y = @max(hi.y, f.anchor.y + f.size.y - 1) };
+    };
+    if (!any) return null;
+    return .{ .turn = if (dir < 0) -1 else 1, .lo = lo, .size = .{ .x = hi.x - lo.x + 1, .y = hi.y - lo.y + 1 } };
 }
 
 /// Whether the link joins two selected cells (and so moves along).
@@ -298,4 +405,59 @@ test "moves are blocked by other tiles but not by the selection itself" {
     try testing.expect(canMove(f.world(), &f.sel, .{ .x = 0, .y = 1 }));
     try f.tiles.put(testing.allocator, .under(.{ .x = 0, .y = 1 }), .{ .kind = .wire });
     try testing.expect(!canMove(f.world(), &f.sel, .{ .x = 0, .y = 1 }));
+}
+
+test "a quarter turn remaps cells, turns gates and keeps links" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    // Gate at (0,0) facing east; a wire into in1 from the west.
+    try f.gateAt(0, 0, 0);
+    try f.wire(-1, 0);
+    try f.link(-1, 0, 0, 0);
+    for (f.tiles.keys()) |n| try f.select(n.cell.x, n.cell.y);
+    const t = rotation(f.world(), &f.sel, 1).?;
+    // Box 4x3 at (-1,0); turned it's 3x4 with the same center.
+    try testing.expectEqual(Cell{ .x = -1, .y = 0 }, t.lo);
+    try testing.expectEqual(Cell{ .x = 4, .y = 3 }, t.size);
+    // The wire ends up north of the gate, the gate faces south.
+    try testing.expectEqual(Cell{ .x = 1, .y = 0 }, t.cell(.{ .x = -1, .y = 0 }));
+    const g = t.tile(f.tiles.get(.top(.{ .x = 0, .y = 0 })).?);
+    try testing.expectEqual(@as(u8, 1), g.rot);
+    // Part 0 (in1) lands where a south-facing gate has it, and its link
+    // still arrives across the pin's side.
+    const in1 = t.cell(.{ .x = 0, .y = 0 });
+    const anchor = gate.anchorOf(in1, 0, 1);
+    try testing.expectEqual(in1, gate.pinCell(anchor, .in1, 1));
+    try testing.expectEqual(Cell{ .x = -1, .y = 1 }, anchor);
+    const l = t.link(Link.between(.top(.{ .x = -1, .y = 0 }), .top(.{ .x = 0, .y = 0 })).?);
+    try testing.expectEqual(Link.between(.top(.{ .x = 1, .y = 0 }), .top(in1)).?, l);
+    try testing.expectEqual(protocol.Side.north, gate.pinSide(.in1, 1));
+    // Every gate part lands on its turned cell.
+    for (0..gate.parts) |p| {
+        const part: u8 = @intCast(p);
+        try testing.expectEqual(gate.partCell(anchor, part, 1), t.cell(gate.partCell(.{ .x = 0, .y = 0 }, part, 0)));
+    }
+    // Four turns either way are the identity; cw then ccw too.
+    var c: Cell = .{ .x = 2, .y = 1 };
+    for (0..4) |_| c = t.cell(c);
+    try testing.expectEqual(Cell{ .x = 2, .y = 1 }, c);
+    var back = t;
+    back.turn = -1;
+    back.lo = .{ .x = -1, .y = 0 };
+    back.size = .{ .x = 3, .y = 4 };
+    try testing.expectEqual(Cell{ .x = -1, .y = 0 }, back.cell(.{ .x = 1, .y = 0 }));
+    try testing.expect(canApply(f.world(), &f.sel, t));
+    // Something in the way refuses it.
+    try f.wire(0, 3);
+    try testing.expect(!canApply(f.world(), &f.sel, t));
+}
+
+test "moves don't land inside another module" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    try f.frames.put(testing.allocator, 1, .{ .uid = 1, .kind = .module, .challenge = 0, .anchor = .{ .x = 5, .y = 0 }, .size = .{ .x = 4, .y = 4 } });
+    try f.wire(0, 0);
+    try f.select(0, 0);
+    try testing.expect(canMove(f.world(), &f.sel, .{ .x = 4, .y = 0 }));
+    try testing.expect(!canMove(f.world(), &f.sel, .{ .x = 6, .y = 1 }));
 }

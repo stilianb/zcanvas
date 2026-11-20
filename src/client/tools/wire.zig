@@ -8,6 +8,8 @@
 //!   layer instead, so the new wire passes beneath without connecting. Shift
 //!   is read at every step, so it can be held just for the crossing.
 //! - Right click / drag: clear cells (both layers, and their connections).
+//! - Inside a pasted module nothing is placed or erased (not-allowed
+//!   cursor); only its ports take wires, from outside the module.
 //! - Options row / keys 1-8: color for newly placed wires.
 const Tool = @import("../Tool.zig");
 const Editor = @import("../Editor.zig");
@@ -67,6 +69,10 @@ var stroke: ?Stroke = null;
 /// - occupied, Shift: the `under` layer (null if something's already there,
 ///   since a cell holds at most one under-wire)
 fn target(ed: *const Editor, cell: grid.Cell, shift: bool) ?grid.Node {
+    if (ed.locked(cell)) {
+        const t = ed.tileAt(cell) orelse return null;
+        return if (!shift and t.kind == .port) .top(cell) else null;
+    }
     const top = ed.tileAt(cell) orelse return .top(cell);
     if (!shift) {
         if (top.kind == .nand and gate.pinOf(top.part) == null) return null;
@@ -95,9 +101,12 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
 }
 
 fn pointerMove(ed: *Editor, p: input.Pointer) void {
+    const cell = grid.cellAt(p.wx, p.wy);
+    const erasing = if (stroke) |st| st.mode == .erase else false;
+    const blocked = ed.locked(cell) and (erasing or target(ed, cell, p.mods.shift) == null);
+    ed.setCursor(if (blocked) "not-allowed" else "crosshair");
     // Pointer into the global (not a copy) so the stroke advances.
     const s: *Stroke = if (stroke) |*st| st else return;
-    const cell = grid.cellAt(p.wx, p.wy);
     if (grid.eql(cell, s.last_cell)) return;
     // Visit every cell between samples (orthogonal steps only) so a fast
     // stroke stays continuous and every step is a connectable edge.
@@ -107,7 +116,10 @@ fn pointerMove(ed: *Editor, p: input.Pointer) void {
             switch (ctx.s.mode) {
                 .draw => {
                     const n = place(ctx.ed, c, ctx.shift);
-                    if (ctx.s.last) |prev| if (n) |cur| ctx.ed.setLink(prev, cur, true);
+                    if (ctx.s.last) |prev| if (n) |cur| {
+                        // Never between two cells of one module (its interior).
+                        if (!ctx.ed.sameModule(prev.cell, cur.cell)) ctx.ed.setLink(prev, cur, true);
+                    };
                     ctx.s.last = n;
                 },
                 .erase => ctx.ed.clearCell(c),

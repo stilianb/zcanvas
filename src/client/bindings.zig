@@ -12,7 +12,8 @@ pub const Action = union(enum) {
     hold_tool: tools.Id,
     /// Pick item `n` in the active tool's options row (e.g. wire color).
     tool_option: usize,
-    /// Rotate what the active tool places: +1 clockwise, -1 counter-clockwise.
+    /// Rotate what the active tool places (with the cursor tool: the
+    /// selection): +1 clockwise, -1 counter-clockwise.
     rotate: i8,
     /// Delete the selection (cursor tool).
     delete,
@@ -25,7 +26,8 @@ pub const Action = union(enum) {
     paste,
     /// Paste a copy of the selection right next to it.
     duplicate,
-    /// Cancel a pending paste, or else clear the selection.
+    /// Cancel a drag in progress (marquee, move, pin, resize, a panel item)
+    /// or a pending paste; with none, clear the selection.
     cancel,
     /// PLAY / STOP the active board's test; true = skip to the end (run
     /// every remaining row at once).

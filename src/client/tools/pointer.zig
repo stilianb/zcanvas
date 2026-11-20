@@ -13,6 +13,11 @@
 //! - Drag a challenge pin: move it to another cell on its board's border.
 //! - Drag a board's corner handle: resize the board (pins on the right and
 //!   bottom edges follow those edges).
+//!   A moved pin's wires follow it (new wire is laid from its old cell);
+//!   where they can't, the ghost warns "WILL DISCONNECT n WIRES".
+//! - Escape during any drag (marquee, move, pin, resize) cancels it.
+//! - R / Shift+R: turn the selection a quarter turn clockwise / counter-
+//!   clockwise about its center (refused if a cell it lands on is taken).
 //! - Right click a challenge pin: remove the board (on a custom board,
 //!   remove just that pin). Right click a pasted component: delete it.
 //! Moves snap to cells and keep connections inside the moved group; links to
@@ -28,6 +33,7 @@ const theme = @import("../theme.zig");
 const selection = @import("../selection.zig");
 const challenge = @import("../challenge.zig");
 const frame_mod = @import("../frame.zig");
+const pinwire = @import("../pinwire.zig");
 
 pub const tool: Tool = .{
     .name = "cursor",
@@ -38,8 +44,17 @@ pub const tool: Tool = .{
     .pointerMove = pointerMove,
     .pointerUp = pointerUp,
     .deactivate = deactivate,
+    .cancel = cancel,
+    .rotate = rotate,
     .drawOverlay = drawOverlay,
 };
+
+/// R / Shift+R: turn the selection a quarter turn about its center (not
+/// while dragging).
+fn rotate(ed: *Editor, dir: i8) void {
+    if (drag != null or ed.pasting) return;
+    _ = ed.rotateSelection(dir);
+}
 
 /// Pointer travel (CSS px) before a press becomes a drag.
 const drag_threshold: f32 = 4;
@@ -131,7 +146,7 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
     const cell = grid.cellAt(p.wx, p.wy);
     if (ed.pasting) {
         switch (p.button) {
-            .left => _ = ed.pasteAt(cell),
+            .left => if (!ed.pasteAt(cell)) ed.flash("NO ROOM"),
             .right => ed.cancelPaste(),
             else => {},
         }
@@ -237,6 +252,14 @@ fn pointerUp(ed: *Editor, _: input.Pointer) void {
     }
 }
 
+/// Escape: drop a marquee, move, pin drag or resize (nothing changes).
+fn cancel(ed: *Editor) bool {
+    if (drag == null) return false;
+    drag = null;
+    ed.rebuild();
+    return true;
+}
+
 fn deactivate(ed: *Editor) void {
     drag = null;
     ed.pasting = false;
@@ -304,6 +327,8 @@ fn drawOverlay(ed: *Editor, b: *gpu.Batch) void {
             const ok = ed.canMovePin(from, to);
             b.rectWorld(grid.origin(to), .{ grid.size, grid.size }, 0, withAlpha(if (ok) theme.accent else theme.red, 0.3));
             if (ed.tileAt(from)) |t| Editor.drawTile(b, grid.origin(to), grid.size, t, .top, 0, false, theme.preview_alpha);
+            const o = grid.origin(to);
+            if (ok) drawPinPlan(ed, b, &.{.{ .from = from, .to = to }}, .{ o[0], o[1] + grid.size + 4 });
         },
         .resize => |uid| {
             const board = boardByUid(ed, uid) orelse return;
@@ -314,12 +339,35 @@ fn drawOverlay(ed: *Editor, b: *gpu.Batch) void {
             const pos = grid.origin(board.anchor);
             const wsize: [2]f32 = .{ @as(f32, @floatFromInt(@max(size.x, 1))) * grid.size, @as(f32, @floatFromInt(@max(size.y, 1))) * grid.size };
             Editor.drawOutline(b, pos, wsize, 2 * line_t, withAlpha(color, 0.9));
-            if (plan) |n| for (moves[0..n]) |m| {
-                if (grid.eql(m.from, m.to)) continue;
-                if (ed.tileAt(m.from)) |t| Editor.drawTile(b, grid.origin(m.to), grid.size, t, .top, 0, false, theme.preview_alpha);
-            };
+            if (plan) |n| {
+                for (moves[0..n]) |m| {
+                    if (grid.eql(m.from, m.to)) continue;
+                    if (ed.tileAt(m.from)) |t| Editor.drawTile(b, grid.origin(m.to), grid.size, t, .top, 0, false, theme.preview_alpha);
+                }
+                drawPinPlan(ed, b, moves[0..n], .{ pos[0], pos[1] + wsize[1] + 6 });
+            }
         },
     }
+}
+
+/// Ghost of the wire a pin move lays to keep the pins connected, and a
+/// warning at `at` (world) if some links can't be kept.
+fn drawPinPlan(ed: *Editor, b: *gpu.Batch, moves: []const Editor.PinMove, at: [2]f32) void {
+    var p = ed.pinPlan(moves) orelse return;
+    defer p.deinit(ed.gpa);
+    for (p.wires.items) |w| {
+        const sides = grid.linkedSides(.top(w.cell), &p, struct {
+            fn has(plan: *const pinwire.Plan, l: grid.Link) bool {
+                for (plan.links.items) |x| if (std.meta.eql(x, l)) return true;
+                return false;
+            }
+        }.has);
+        Editor.drawTile(b, grid.origin(w.cell), grid.size, .{ .kind = .wire, .color = w.color }, .top, sides, true, theme.preview_alpha);
+    }
+    if (p.dropped == 0) return;
+    var buf: [40]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "WILL DISCONNECT {d} WIRE{s}", .{ p.dropped, if (p.dropped == 1) "" else "S" }) catch return;
+    b.textWorld(at, 3, text, theme.red);
 }
 
 /// The selection drawn translucently, shifted by `d`, with only the links
