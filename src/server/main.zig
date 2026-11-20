@@ -47,7 +47,10 @@ pub fn main(init: std.process.Init) !void {
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    if (data_path) |path| try persist.load(&room, path);
+    if (data_path) |path| {
+        try persist.load(&room, path);
+        room.dropAllBoards();
+    }
 
     try group.concurrent(io, Room.tick, .{&room});
     if (data_path) |path| {

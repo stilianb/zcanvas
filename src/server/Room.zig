@@ -141,6 +141,8 @@ pub fn leave(room: *Room, client: *Client) void {
         }
     }
     _ = room.cursors.swapRemove(client.id);
+    // Their challenge boards can't be edited by anyone else, so close them.
+    removeBoardsLocked(room, client.id, true);
 
     var buf: [5]u8 = undefined;
     room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.user_left), client.id), null);
@@ -459,6 +461,115 @@ pub fn restore(room: *Room, snap: persist.Snapshot) !RestoreStats {
     stats.links = room.links.count();
     stats.frames = room.frames.count();
     return stats;
+}
+
+/// Startup only, before any client joins: drop every challenge board and
+/// its pins. Modules stay. The room is marked dirty so the removal is saved.
+pub fn dropAllBoards(room: *Room) void {
+    room.mutex.lockUncancelable(room.io);
+    defer room.mutex.unlock(room.io);
+    removeBoardsLocked(room, null, false);
+}
+
+/// Remove every board created by `owner` (null = every board). Caller holds
+/// `mutex`.
+fn removeBoardsLocked(room: *Room, owner: ?u32, broadcast: bool) void {
+    while (true) {
+        var next: ?protocol.Frame = null;
+        for (room.frames.values()) |f| {
+            if (f.kind != .board) continue;
+            if (owner) |id| if (f.uid >> 16 != id) continue;
+            next = f;
+            break;
+        }
+        removeBoardLocked(room, next orelse return, broadcast);
+    }
+}
+
+/// Remove a board frame and its pins (input/output tiles on its border),
+/// along with every link touching a pin. Wires and other frames stay. With
+/// `broadcast`, every client gets each removal, as `handle` sends them.
+/// Caller holds `mutex`.
+fn removeBoardLocked(room: *Room, frame: protocol.Frame, broadcast: bool) void {
+    std.debug.assert(frame.kind == .board);
+    const x0 = frame.anchor.x;
+    const y0 = frame.anchor.y;
+    const x1 = x0 + frame.size.x - 1;
+    const y1 = y0 + frame.size.y - 1;
+    var y = y0;
+    while (y <= y1) : (y += 1) {
+        var x = x0;
+        while (x <= x1) : (x += 1) {
+            if (x != x0 and x != x1 and y != y0 and y != y1) continue;
+            const node: protocol.Node = .top(.{ .x = x, .y = y });
+            const tile = room.tiles.get(node) orelse continue;
+            if (tile.kind != .input and tile.kind != .output) continue;
+            _ = room.tiles.swapRemove(node);
+            for (protocol.Link.aroundNode(node)) |l| _ = room.links.swapRemove(l);
+            room.dirty = true;
+            if (broadcast) {
+                var buf: [1 + @sizeOf(protocol.TileOp)]u8 = undefined;
+                const out: protocol.TileOp = .{ .node = node, .tile = .{ .kind = .none } };
+                room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.tile), out), null);
+            }
+        }
+    }
+    _ = room.frames.swapRemove(frame.uid);
+    room.dirty = true;
+    if (broadcast) {
+        var buf: [1 + @sizeOf(protocol.FrameOp)]u8 = undefined;
+        const out: protocol.FrameOp = .{ .frame = frame, .on = 0 };
+        room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.frame), out), null);
+    }
+}
+
+test "removing a board drops its pins and their links, keeps wires and modules" {
+    const gpa = std.testing.allocator;
+    var room: Room = .{ .gpa = gpa, .io = std.testing.io };
+    defer room.deinit();
+
+    // Board of user 5: 4x3 at (0,0), input pin (0,1), output pin (3,1).
+    const board: protocol.Frame = .{ .uid = (5 << 16) | 1, .kind = .board, .challenge = 0, .anchor = .{ .x = 0, .y = 0 }, .size = .{ .x = 4, .y = 3 } };
+    // Board of user 7, no pins: must survive a removal for user 5.
+    const other: protocol.Frame = .{ .uid = (7 << 16) | 1, .kind = .board, .challenge = 0, .anchor = .{ .x = 20, .y = 0 }, .size = .{ .x = 2, .y = 2 } };
+    // Module of user 6 with an input-kind tile on its border: not a pin.
+    const module: protocol.Frame = .{ .uid = (6 << 16) | 1, .kind = .module, .challenge = 2, .anchor = .{ .x = 10, .y = 10 }, .size = .{ .x = 2, .y = 2 } };
+    try room.frames.put(gpa, board.uid, board);
+    try room.frames.put(gpa, other.uid, other);
+    try room.frames.put(gpa, module.uid, module);
+
+    const wire: protocol.Tile = .{ .kind = .wire };
+    const input: protocol.Tile = .{ .kind = .input };
+    const output: protocol.Tile = .{ .kind = .output };
+    try room.tiles.put(gpa, .top(.{ .x = 0, .y = 1 }), input);
+    try room.tiles.put(gpa, .top(.{ .x = 3, .y = 1 }), output);
+    try room.tiles.put(gpa, .top(.{ .x = -1, .y = 1 }), wire);
+    try room.tiles.put(gpa, .top(.{ .x = 4, .y = 1 }), wire);
+    try room.tiles.put(gpa, .top(.{ .x = 5, .y = 1 }), wire);
+    try room.tiles.put(gpa, .top(.{ .x = 10, .y = 10 }), input);
+    try room.links.put(gpa, protocol.Link.between(.top(.{ .x = -1, .y = 1 }), .top(.{ .x = 0, .y = 1 })).?, {});
+    try room.links.put(gpa, protocol.Link.between(.top(.{ .x = 3, .y = 1 }), .top(.{ .x = 4, .y = 1 })).?, {});
+    try room.links.put(gpa, protocol.Link.between(.top(.{ .x = 4, .y = 1 }), .top(.{ .x = 5, .y = 1 })).?, {});
+
+    room.dirty = false;
+    removeBoardsLocked(&room, 5, false);
+    try std.testing.expect(room.dirty);
+    try std.testing.expect(!room.frames.contains(board.uid));
+    try std.testing.expect(room.frames.contains(other.uid));
+    try std.testing.expect(room.frames.contains(module.uid));
+    try std.testing.expect(!room.tiles.contains(.top(.{ .x = 0, .y = 1 })));
+    try std.testing.expect(!room.tiles.contains(.top(.{ .x = 3, .y = 1 })));
+    try std.testing.expect(room.tiles.contains(.top(.{ .x = -1, .y = 1 })));
+    try std.testing.expect(room.tiles.contains(.top(.{ .x = 4, .y = 1 })));
+    try std.testing.expect(room.tiles.contains(.top(.{ .x = 10, .y = 10 })));
+    try std.testing.expectEqual(@as(usize, 1), room.links.count());
+    try std.testing.expect(room.links.contains(protocol.Link.between(.top(.{ .x = 4, .y = 1 }), .top(.{ .x = 5, .y = 1 })).?));
+
+    // Startup drops every remaining board; the module stays.
+    removeBoardsLocked(&room, null, false);
+    try std.testing.expect(!room.frames.contains(other.uid));
+    try std.testing.expect(room.frames.contains(module.uid));
+    try std.testing.expectEqual(@as(usize, 1), room.frames.count());
 }
 
 /// Tell everyone who is connected (ids and names). Caller holds `mutex`.
