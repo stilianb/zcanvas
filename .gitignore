@@ -1,3 +1,6 @@
 .zig-cache/
 zig-out/
 .claude/worktrees/
+canvas.dat
+canvas.dat.tmp
+canvas.dat.bad

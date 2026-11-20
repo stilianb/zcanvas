@@ -13,6 +13,7 @@
 const std = @import("std");
 const Io = std.Io;
 const protocol = @import("shared").protocol;
+const persist = @import("persist.zig");
 
 const Room = @This();
 
@@ -37,6 +38,8 @@ links: std.AutoArrayHashMapUnmanaged(protocol.Link, void) = .empty,
 /// draw them.
 frames: std.AutoArrayHashMapUnmanaged(u32, protocol.Frame) = .empty,
 next_user: u32 = 1,
+/// Tiles, links or frames changed since the last snapshot (see persist.zig).
+dirty: bool = false,
 
 /// Upper bound on stored tiles, so one client can't exhaust server memory.
 pub const max_tiles = 1 << 20;
@@ -161,39 +164,9 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
         },
         .tile => {
             const op = protocol.read(protocol.TileOp, data[1..]) orelse return error.BadMessage;
-            const node: protocol.Node = .{ .cell = op.node.cell, .layer = op.node.layer };
-            switch (node.layer) {
-                .top => {},
-                // Only wires can pass under another tile.
-                .under => if (op.tile.kind != .wire and op.tile.kind != .none) return error.BadMessage,
-                _ => return error.BadMessage,
-            }
-            const tile: protocol.Tile = switch (op.tile.kind) {
-                .none => .{ .kind = .none },
-                .wire => blk: {
-                    if (op.tile.color >= protocol.wire_color_count) return error.BadMessage;
-                    break :blk .{ .kind = .wire, .color = op.tile.color };
-                },
-                .toggle => .{ .kind = .toggle, .on = @intFromBool(op.tile.on != 0) },
-                .nand => blk: {
-                    if (op.tile.part >= protocol.nand_size * protocol.nand_size) return error.BadMessage;
-                    if (op.tile.rot >= 4) return error.BadMessage;
-                    break :blk .{ .kind = .nand, .part = op.tile.part, .rot = op.tile.rot };
-                },
-                .input => blk: {
-                    if (op.tile.part >= protocol.max_challenge_inputs) return error.BadMessage;
-                    break :blk .{ .kind = .input, .on = @intFromBool(op.tile.on != 0), .part = op.tile.part, .color = op.tile.color };
-                },
-                .port => blk: {
-                    if (op.tile.part >= @max(protocol.max_challenge_inputs, protocol.max_challenge_outputs) or op.tile.rot > 1) return error.BadMessage;
-                    break :blk .{ .kind = .port, .color = op.tile.color, .part = op.tile.part, .rot = op.tile.rot };
-                },
-                .output => blk: {
-                    if (op.tile.part >= protocol.max_challenge_outputs) return error.BadMessage;
-                    break :blk .{ .kind = .output, .part = op.tile.part, .color = op.tile.color };
-                },
-                _ => return error.BadMessage,
-            };
+            const valid = validTileOp(op) orelse return error.BadMessage;
+            const node = valid.node;
+            const tile = valid.tile;
             const changed = if (tile.kind == .none) blk: {
                 if (!room.tiles.swapRemove(node)) break :blk false;
                 // Every replica drops the touching links itself on removal.
@@ -210,6 +183,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
                 break :blk !same;
             };
             if (changed) {
+                room.dirty = true;
                 var buf: [1 + @sizeOf(protocol.TileOp)]u8 = undefined;
                 const out: protocol.TileOp = .{ .node = node, .tile = tile };
                 // The sender already applied it locally.
@@ -218,11 +192,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
         },
         .link => {
             const op = protocol.read(protocol.LinkOp, data[1..]) orelse return error.BadMessage;
-            const l: protocol.Link = .{ .cell = op.link.cell, .dir = op.link.dir, .layers = op.link.layers & 0b11 };
-            switch (l.dir) {
-                .east, .south => {},
-                _ => return error.BadMessage,
-            }
+            const l = validLink(op.link) orelse return error.BadMessage;
             const changed = if (op.on != 0) blk: {
                 // A link needs a tile on both ends. If one was removed
                 // concurrently, drop the op; the sender's replica drops the
@@ -233,6 +203,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
                 break :blk !gop.found_existing;
             } else room.links.swapRemove(l);
             if (changed) {
+                room.dirty = true;
                 var buf: [1 + @sizeOf(protocol.LinkOp)]u8 = undefined;
                 const out: protocol.LinkOp = .{ .link = l, .on = @intFromBool(op.on != 0) };
                 room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.link), out), client);
@@ -240,17 +211,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
         },
         .frame => {
             const op = protocol.read(protocol.FrameOp, data[1..]) orelse return error.BadMessage;
-            var f = op.frame;
-            f._pad = .{ 0, 0 };
-            f._pad2 = .{ 0, 0 };
-            switch (f.kind) {
-                .board, .module => {},
-                _ => return error.BadMessage,
-            }
-            // Only custom components carry a name, and only characters the
-            // client font can draw.
-            if (!f.nameOk()) return error.BadMessage;
-            if (f.size.x < 1 or f.size.y < 1 or f.size.x > protocol.max_frame_size or f.size.y > protocol.max_frame_size) return error.BadMessage;
+            const f = validFrame(op.frame) orelse return error.BadMessage;
             const changed = if (op.on != 0) blk: {
                 const gop = try room.frames.getOrPut(room.gpa, f.uid);
                 if (!gop.found_existing and room.frames.count() > max_frames) {
@@ -262,6 +223,7 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
                 break :blk !same;
             } else room.frames.swapRemove(f.uid);
             if (changed) {
+                room.dirty = true;
                 var buf: [1 + @sizeOf(protocol.FrameOp)]u8 = undefined;
                 const out: protocol.FrameOp = .{ .frame = f, .on = @intFromBool(op.on != 0) };
                 room.broadcastLocked(protocol.encode(&buf, @backingInt(protocol.ServerTag.frame), out), client);
@@ -269,6 +231,161 @@ pub fn handle(room: *Room, client: *Client, data: []const u8) !void {
         },
         _ => return error.BadMessage,
     }
+}
+
+/// A tile op with its node and tile normalized (padding zeroed, unused
+/// fields cleared), or null if a client may not send it. `.none` (clear) is
+/// valid here; stored tiles never have it.
+pub fn validTileOp(op: protocol.TileOp) ?protocol.TileOp {
+    const node: protocol.Node = .{ .cell = op.node.cell, .layer = op.node.layer };
+    switch (node.layer) {
+        .top => {},
+        // Only wires can pass under another tile.
+        .under => if (op.tile.kind != .wire and op.tile.kind != .none) return null,
+        _ => return null,
+    }
+    const tile: protocol.Tile = switch (op.tile.kind) {
+        .none => .{ .kind = .none },
+        .wire => blk: {
+            if (op.tile.color >= protocol.wire_color_count) return null;
+            break :blk .{ .kind = .wire, .color = op.tile.color };
+        },
+        .toggle => .{ .kind = .toggle, .on = @intFromBool(op.tile.on != 0) },
+        .nand => blk: {
+            if (op.tile.part >= protocol.nand_size * protocol.nand_size) return null;
+            if (op.tile.rot >= 4) return null;
+            break :blk .{ .kind = .nand, .part = op.tile.part, .rot = op.tile.rot };
+        },
+        .input => blk: {
+            if (op.tile.part >= protocol.max_challenge_inputs) return null;
+            break :blk .{ .kind = .input, .on = @intFromBool(op.tile.on != 0), .part = op.tile.part, .color = op.tile.color };
+        },
+        .port => blk: {
+            if (op.tile.part >= @max(protocol.max_challenge_inputs, protocol.max_challenge_outputs) or op.tile.rot > 1) return null;
+            break :blk .{ .kind = .port, .color = op.tile.color, .part = op.tile.part, .rot = op.tile.rot };
+        },
+        .output => blk: {
+            if (op.tile.part >= protocol.max_challenge_outputs) return null;
+            break :blk .{ .kind = .output, .part = op.tile.part, .color = op.tile.color };
+        },
+        _ => return null,
+    };
+    return .{ .node = node, .tile = tile };
+}
+
+/// The link normalized, or null if malformed. Does not check its ends.
+pub fn validLink(link: protocol.Link) ?protocol.Link {
+    const l: protocol.Link = .{ .cell = link.cell, .dir = link.dir, .layers = link.layers & 0b11 };
+    return switch (l.dir) {
+        .east, .south => l,
+        _ => null,
+    };
+}
+
+/// The frame with padding zeroed, or null if malformed.
+pub fn validFrame(frame: protocol.Frame) ?protocol.Frame {
+    var f = frame;
+    f._pad = .{ 0, 0 };
+    f._pad2 = .{ 0, 0 };
+    switch (f.kind) {
+        .board, .module => {},
+        _ => return null,
+    }
+    // Only custom components carry a name, and only characters the
+    // client font can draw.
+    if (!f.nameOk()) return null;
+    if (f.size.x < 1 or f.size.y < 1 or f.size.x > protocol.max_frame_size or f.size.y > protocol.max_frame_size) return null;
+    return f;
+}
+
+/// A copy of the persistent state (tiles, links, frames), owned by the
+/// caller. Clears `dirty`; on a failed save, call `markDirty`.
+pub fn snapshot(room: *Room, gpa: std.mem.Allocator) !persist.Snapshot {
+    try room.mutex.lock(room.io);
+    defer room.mutex.unlock(room.io);
+
+    const tiles = try gpa.alloc(protocol.TileOp, room.tiles.count());
+    errdefer gpa.free(tiles);
+    for (tiles, room.tiles.keys(), room.tiles.values()) |*op, node, tile| op.* = .{ .node = node, .tile = tile };
+    const links = try gpa.dupe(protocol.Link, room.links.keys());
+    errdefer gpa.free(links);
+    const frames = try gpa.dupe(protocol.Frame, room.frames.values());
+    room.dirty = false;
+    return .{ .tiles = tiles, .links = links, .frames = frames };
+}
+
+pub fn markDirty(room: *Room) void {
+    room.mutex.lockUncancelable(room.io);
+    defer room.mutex.unlock(room.io);
+    room.dirty = true;
+}
+
+pub fn isDirty(room: *Room) bool {
+    room.mutex.lockUncancelable(room.io);
+    defer room.mutex.unlock(room.io);
+    return room.dirty;
+}
+
+pub const RestoreStats = struct {
+    tiles: usize = 0,
+    links: usize = 0,
+    frames: usize = 0,
+    dropped: usize = 0,
+};
+
+/// Load a snapshot into an empty room, before any client joins. Entries
+/// `handle` would reject, duplicates, entries past the limits, and links
+/// with a missing end are dropped.
+pub fn restore(room: *Room, snap: persist.Snapshot) !RestoreStats {
+    std.debug.assert(room.tiles.count() == 0 and room.links.count() == 0 and room.frames.count() == 0);
+    var stats: RestoreStats = .{};
+    for (snap.tiles) |op| {
+        const v = validTileOp(op) orelse {
+            stats.dropped += 1;
+            continue;
+        };
+        if (v.tile.kind == .none or room.tiles.count() >= max_tiles) {
+            stats.dropped += 1;
+            continue;
+        }
+        const gop = try room.tiles.getOrPut(room.gpa, v.node);
+        if (gop.found_existing) stats.dropped += 1;
+        gop.value_ptr.* = v.tile;
+    }
+    for (snap.links) |link| {
+        const l = validLink(link) orelse {
+            stats.dropped += 1;
+            continue;
+        };
+        const ends = l.ends();
+        if (!room.tiles.contains(ends[0]) or !room.tiles.contains(ends[1])) {
+            stats.dropped += 1;
+            continue;
+        }
+        if ((try room.links.getOrPut(room.gpa, l)).found_existing) stats.dropped += 1;
+    }
+    var max_owner: u32 = 0;
+    for (snap.frames) |frame| {
+        const f = validFrame(frame) orelse {
+            stats.dropped += 1;
+            continue;
+        };
+        if (room.frames.count() >= max_frames) {
+            stats.dropped += 1;
+            continue;
+        }
+        const gop = try room.frames.getOrPut(room.gpa, f.uid);
+        if (gop.found_existing) stats.dropped += 1;
+        gop.value_ptr.* = f;
+        max_owner = @max(max_owner, f.uid >> 16);
+    }
+    // Clients pick frame uids as `user_id << 16 | counter`. Start user ids
+    // above every owner in the loaded frames, so new uids can't collide.
+    room.next_user = @max(room.next_user, max_owner + 1);
+    stats.tiles = room.tiles.count();
+    stats.links = room.links.count();
+    stats.frames = room.frames.count();
+    return stats;
 }
 
 /// Send `bytes` to every client except `except`. Caller holds `mutex`.

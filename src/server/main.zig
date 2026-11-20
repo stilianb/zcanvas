@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const Room = @import("Room.zig");
+const persist = @import("persist.zig");
 
 const log = std.log.scoped(.server);
 
@@ -19,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
 
     var port: u16 = 8080;
     var host: []const u8 = "127.0.0.1";
+    var data_path: ?[]const u8 = "canvas.dat";
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -28,8 +30,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
             host = args[i];
+        } else if (std.mem.eql(u8, args[i], "--data") and i + 1 < args.len) {
+            i += 1;
+            data_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--no-persist")) {
+            data_path = null;
         } else {
-            std.debug.print("usage: canvas-server [--host 127.0.0.1] [--port 8080]\n", .{});
+            std.debug.print("usage: canvas-server [--host 127.0.0.1] [--port 8080] [--data canvas.dat | --no-persist]\n", .{});
             return;
         }
     }
@@ -40,7 +47,13 @@ pub fn main(init: std.process.Init) !void {
     var group: Io.Group = .init;
     defer group.cancel(io);
 
+    if (data_path) |path| try persist.load(&room, path);
+
     try group.concurrent(io, Room.tick, .{&room});
+    if (data_path) |path| {
+        persist.installSignalHandlers();
+        try group.concurrent(io, persist.run, .{ &room, path });
+    } else log.info("persistence disabled", .{});
 
     const address = try Io.net.IpAddress.parse(host, port);
     var server = try address.listen(io, .{ .reuse_address = true });
@@ -54,6 +67,10 @@ pub fn main(init: std.process.Init) !void {
             stream.close(io);
         };
     }
+}
+
+test {
+    _ = persist;
 }
 
 fn handleConnection(room: *Room, stream: Io.net.Stream) void {
