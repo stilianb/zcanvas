@@ -1352,7 +1352,7 @@ pub fn canMovePin(ed: *const Editor, from: grid.Cell, to: grid.Cell) bool {
 pub fn movePin(ed: *Editor, from: grid.Cell, to: grid.Cell) bool {
     if (!ed.canMovePin(from, to)) return false;
     if (grid.eql(from, to)) return true;
-    ed.applyPinMoves(&.{.{ .from = from, .to = to }});
+    ed.applyPinMoves(&.{.{ .from = from, .to = to }}, null);
     return true;
 }
 
@@ -1366,12 +1366,16 @@ pub fn pinPlan(ed: *const Editor, moves: []const PinMove) ?pinwire.Plan {
 
 /// Move pins all at once (every destination checked free), laying wire so
 /// their links survive where possible.
-fn applyPinMoves(ed: *Editor, moves: []const PinMove) void {
+/// `resized`: the board's new frame when resizing. It's sent between
+/// removing the old pins and placing the new ones, because the server only
+/// accepts a pin on the border of the sender's board as it stands.
+fn applyPinMoves(ed: *Editor, moves: []const PinMove, resized: ?frame_mod.Frame) void {
     var p = ed.pinPlan(moves) orelse pinwire.Plan{};
     defer p.deinit(ed.gpa);
     var tiles: [max_pins]protocol.Tile = undefined;
     for (moves, 0..) |m, i| tiles[i] = ed.tileAt(m.from).?;
     for (moves) |m| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.from), .{ .kind = .none });
+    if (resized) |f| ed.setFrame(f, true);
     for (moves, 0..) |m, i| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.to), tiles[i]);
     for (p.wires.items) |w| ed.setTile(.top(w.cell), .{ .kind = .wire, .color = w.color });
     for (p.links.items) |l| {
@@ -1421,10 +1425,9 @@ pub fn resizePlan(ed: *const Editor, board: *const challenge.Board, size: grid.C
 pub fn resizeBoard(ed: *Editor, board: challenge.Board, size: grid.Cell) bool {
     var moves: [max_pins]PinMove = undefined;
     const n = ed.resizePlan(&board, size, &moves) orelse return false;
-    ed.applyPinMoves(moves[0..n]);
     var f = board.frame();
     f.size = size;
-    ed.setFrame(f, true);
+    ed.applyPinMoves(moves[0..n], f);
     return true;
 }
 
