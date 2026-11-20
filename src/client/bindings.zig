@@ -25,6 +25,9 @@ pub const Action = union(enum) {
     paste,
     /// Paste a copy of the selection right next to it.
     duplicate,
+    /// Undo / redo your own last edit (see history.zig).
+    undo,
+    redo,
     /// Cancel a pending paste, or else clear the selection.
     cancel,
     /// PLAY / STOP the active board's test; true = skip to the end (run
@@ -78,6 +81,9 @@ pub const keys = [_]KeyBinding{
     .{ .key = "x", .ctrl = true, .action = .cut },
     .{ .key = "v", .ctrl = true, .action = .paste },
     .{ .key = "d", .ctrl = true, .action = .duplicate },
+    .{ .key = "z", .ctrl = true, .action = .undo },
+    .{ .key = "z", .ctrl = true, .shift = true, .action = .redo },
+    .{ .key = "y", .ctrl = true, .action = .redo },
     .{ .key = "Escape", .action = .cancel },
 };
 

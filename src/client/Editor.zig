@@ -37,6 +37,7 @@ const bindings = @import("bindings.zig");
 const theme = @import("theme.zig");
 const Tool = @import("Tool.zig");
 const platform = @import("platform.zig");
+const History = @import("history.zig");
 
 const Editor = @This();
 
@@ -123,6 +124,10 @@ pending_delete: ?u8 = null,
 ui_drag: ?UiDrag = null,
 /// Whether the challenge that's up could be saved (see `updateSaveState`).
 save_state: SaveState = .none,
+/// Your undo / redo steps (see history.zig).
+history: History = .{},
+/// A canvas or panel press holds the history group open until pointerUp.
+stroke_held: bool = false,
 
 /// Color index for newly placed wires (`theme.wire_palette`).
 wire_color: u8 = 0,
@@ -292,12 +297,14 @@ fn newFrameUid(ed: *Editor) u32 {
 /// Create, change (same uid) or remove a frame, and sync it.
 pub fn setFrame(ed: *Editor, f: frame_mod.Frame, on: bool) void {
     if (!ed.connected or ed.my_id == 0) return;
+    const before = ed.frames.get(f.uid);
     if (on) {
-        if (ed.frames.get(f.uid)) |cur| if (std.meta.eql(cur, f)) return;
+        if (before) |cur| if (std.meta.eql(cur, f)) return;
         ed.frames.put(ed.gpa, f.uid, f) catch return;
     } else {
         if (!ed.frames.swapRemove(f.uid)) return;
     }
+    ed.history.recordFrame(ed.gpa, f.uid, before, if (on) f else null);
     var buf: [1 + @sizeOf(protocol.FrameOp)]u8 = undefined;
     const op: protocol.FrameOp = .{ .frame = f, .on = @intFromBool(on) };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.frame), op));
@@ -858,13 +865,18 @@ pub fn hasNode(ed: *const Editor, n: grid.Node) bool {
 /// the node and removes its links; replacing one tile with another keeps them.
 pub fn setTile(ed: *Editor, node: grid.Node, tile: protocol.Tile) void {
     if (!ed.connected or ed.my_id == 0) return;
+    const before = ed.tiles.get(node);
     if (tile.kind == .none) {
-        if (!ed.tiles.contains(node)) return;
+        if (before == null) return;
+        // Record the links that go with it first, so undo restores the
+        // tile before relinking it.
+        for (grid.Link.aroundNode(node)) |l| if (ed.links.contains(l)) ed.history.recordLink(ed.gpa, l, true);
         ed.clearNodeLocal(node);
     } else {
-        if (ed.tiles.get(node)) |cur| if (std.meta.eql(cur, tile)) return;
+        if (before) |cur| if (std.meta.eql(cur, tile)) return;
         ed.tiles.put(ed.gpa, node, tile) catch return;
     }
+    ed.history.recordTile(ed.gpa, node, before, if (tile.kind == .none) null else tile);
     var buf: [1 + @sizeOf(protocol.TileOp)]u8 = undefined;
     const op: protocol.TileOp = .{ .node = node, .tile = tile };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.tile), op));
@@ -1217,6 +1229,7 @@ pub fn setLink(ed: *Editor, a: grid.Node, b: grid.Node, on: bool) void {
     } else {
         _ = ed.links.swapRemove(l);
     }
+    ed.history.recordLink(ed.gpa, l, !on);
     var buf: [1 + @sizeOf(protocol.LinkOp)]u8 = undefined;
     const op: protocol.LinkOp = .{ .link = l, .on = @intFromBool(on) };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.link), op));
@@ -1273,6 +1286,7 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
             ed.links.clearRetainingCapacity();
             ed.frames.clearRetainingCapacity();
             ed.selected.clear();
+            ed.history.clear(ed.gpa); // a new snapshot: old steps don't apply
             const tile_count = protocol.read(u32, payload[4..]) orelse return;
             const tile_bytes = @min(payload.len - 8, @as(usize, tile_count) * @sizeOf(protocol.TileOp));
             var ops = protocol.readSlice(protocol.TileOp, payload[8..][0..tile_bytes]);
@@ -1384,6 +1398,9 @@ fn makePointer(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: input.
 }
 
 pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: input.Mods, t: f64) void {
+    ed.history.begin();
+    defer ed.history.end(ed.gpa);
+    defer ed.holdStroke();
     ed.pointer_sx = sx;
     ed.pointer_sy = sy;
     ed.pointer_inside = true;
@@ -1438,6 +1455,8 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
 }
 
 pub fn pointerMove(ed: *Editor, sx: f32, sy: f32, mods: input.Mods, t: f64) void {
+    ed.history.begin();
+    defer ed.history.end(ed.gpa);
     ed.pointer_sx = sx;
     ed.pointer_sy = sy;
     ed.pointer_inside = true;
@@ -1471,6 +1490,9 @@ pub fn pointerMove(ed: *Editor, sx: f32, sy: f32, mods: input.Mods, t: f64) void
 }
 
 pub fn pointerUp(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: input.Mods, t: f64) void {
+    ed.history.begin();
+    defer ed.history.end(ed.gpa);
+    defer ed.releaseStroke();
     if (ed.ui_drag) |drag| {
         ed.ui_drag = null;
         ed.updateHover();
@@ -1492,6 +1514,60 @@ pub fn pointerUp(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: inpu
     ed.pointer_owner = null;
     tools.get(id).pointerUp(ed, ed.makePointer(sx, sy, button, mods, t));
     ed.syncCursor();
+}
+
+/// After pointerDown: a press the canvas or a panel took keeps one undo
+/// group open until its pointerUp (see history.zig).
+fn holdStroke(ed: *Editor) void {
+    if (ed.stroke_held or (ed.pointer_owner == null and ed.ui_drag == null)) return;
+    ed.stroke_held = true;
+    ed.history.begin();
+}
+
+fn releaseStroke(ed: *Editor) void {
+    if (!ed.stroke_held or ed.pointer_owner != null or ed.ui_drag != null) return;
+    ed.stroke_held = false;
+    ed.history.end(ed.gpa);
+}
+
+/// Reads and writes the shared state for undo / redo, through the same
+/// set functions as any edit (so they sync and record the redo step).
+const HistoryCtx = struct {
+    ed: *Editor,
+
+    pub fn tileOf(c: HistoryCtx, n: grid.Node) ?protocol.Tile {
+        return c.ed.tiles.get(n);
+    }
+    pub fn linkOn(c: HistoryCtx, l: grid.Link) bool {
+        return c.ed.links.contains(l);
+    }
+    pub fn frameOf(c: HistoryCtx, uid: u32) ?frame_mod.Frame {
+        return c.ed.frames.get(uid);
+    }
+    pub fn putTile(c: HistoryCtx, n: grid.Node, t: ?protocol.Tile) void {
+        c.ed.setTile(n, t orelse .{ .kind = .none });
+    }
+    pub fn putLink(c: HistoryCtx, l: grid.Link, on: bool) void {
+        const e = l.ends();
+        c.ed.setLink(e[0], e[1], on);
+    }
+    pub fn putFrame(c: HistoryCtx, f: frame_mod.Frame, on: bool) void {
+        c.ed.setFrame(f, on);
+    }
+};
+
+/// Undo your last step (Ctrl/Cmd+Z); offline it does nothing.
+pub fn undo(ed: *Editor) void {
+    if (!ed.connected or ed.my_id == 0) return;
+    if (ed.history.undo(ed.gpa, HistoryCtx{ .ed = ed })) selection.prune(ed.world(), &ed.selected);
+    ed.rebuild();
+}
+
+/// Redo the last undone step (Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y).
+pub fn redo(ed: *Editor) void {
+    if (!ed.connected or ed.my_id == 0) return;
+    if (ed.history.redo(ed.gpa, HistoryCtx{ .ed = ed })) selection.prune(ed.world(), &ed.selected);
+    ed.rebuild();
 }
 
 pub fn pointerLeave(ed: *Editor) void {
@@ -1522,6 +1598,8 @@ pub fn wheel(ed: *Editor, sx: f32, sy: f32, dx: f32, dy: f32, mods: input.Mods) 
 
 /// Returns true if the key was handled (JS then calls preventDefault).
 pub fn keyDown(ed: *Editor, k: input.Key) bool {
+    ed.history.begin();
+    defer ed.history.end(ed.gpa);
     ed.setMods(k.mods);
     // While the custom board's name has focus, typing goes there (before
     // tool shortcuts, which are letters too).
@@ -1568,6 +1646,8 @@ fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
         .copy => _ = ed.copySelection(),
         .cut => if (ed.tool() == .pointer) ed.cutSelection(),
         .paste => ed.startPaste(),
+        .undo => ed.undo(),
+        .redo => ed.redo(),
         .duplicate => if (ed.tool() == .pointer) {
             _ = ed.duplicateSelection();
         },
