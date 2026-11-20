@@ -1,15 +1,16 @@
 //! Side panels, separate from the toolbar:
 //! - Challenges (top right): every challenge, with a check mark once solved.
-//!   Only one board is up at a time. Drag one onto the canvas to place its
-//!   board (replacing the current one); click to place it in view, or to
-//!   jump to it if it's the one already up. The active row has a close
-//!   button that removes the board, and a SAVE button: grey while the board
+//!   Each user has one board of their own up at a time; this panel only
+//!   ever deals with yours. Drag one onto the canvas to place its board
+//!   (replacing yours); click to place it in view, or to jump to it if it's
+//!   the one you have up. The active row has a close button that removes
+//!   your board, and a SAVE button: grey while the board
 //!   fails, green when it passes and isn't saved yet (nothing is saved until
 //!   it's clicked) or differs from what's saved, SAVED when it matches.
 //! - Components (top left): what you saved. One row per challenge
 //!   component, then your custom components. Drag one onto the canvas (or
 //!   click) to paste it. EDIT opens it on its board to change it (then
-//!   SAVE). Custom rows also have a delete button (click twice: X, then
+//!   SAVE). Every row also has a delete button (click twice: X, then
 //!   DEL). NEW in the title puts up a custom board; while one is up, the
 //!   panel's first rows are its controls: the name (click, then type) and
 //!   +IN / +OUT (add a pin), SAVE and X (close the board).
@@ -148,16 +149,12 @@ fn saveButton(l: Layout, i: usize, d: f32) [4]f32 {
     return rowButton(l, i, @round(10 * d) + close[2], textButtonWidth(l, "SAVED", d), d);
 }
 
-fn editButton(l: Layout, i: usize, d: f32) [4]f32 {
-    return rowButton(l, i, @round(6 * d), textButtonWidth(l, "EDIT", d), d);
-}
-
-/// Custom rows: delete at the right end, EDIT left of it.
+/// Component rows: delete at the right end, EDIT left of it.
 fn deleteButton(l: Layout, i: usize, d: f32) [4]f32 {
     return rowButton(l, i, @round(6 * d), textButtonWidth(l, "DEL", d), d);
 }
 
-fn customEditButton(l: Layout, i: usize, d: f32) [4]f32 {
+fn editButton(l: Layout, i: usize, d: f32) [4]f32 {
     const del = deleteButton(l, i, d);
     return rowButton(l, i, @round(10 * d) + del[2], textButtonWidth(l, "EDIT", d), d);
 }
@@ -221,12 +218,13 @@ pub fn hit(ed: *const Editor, sx: f32, sy: f32) ?Editor.UiHit {
                     if (inButton(sx, sy, saveButton(p, i, d))) return .save_challenge;
                 },
                 .component => |id| {
+                    if (inButton(sx, sy, deleteButton(p, i, d))) return .{ .delete_component = id };
                     if (inButton(sx, sy, editButton(p, i, d))) return .{ .edit_component = id };
                     return .{ .item = .{ .component = id } };
                 },
                 .custom => |k| {
                     if (inButton(sx, sy, deleteButton(p, i, d))) return .{ .delete_custom = k };
-                    if (inButton(sx, sy, customEditButton(p, i, d))) return .{ .edit_custom = k };
+                    if (inButton(sx, sy, editButton(p, i, d))) return .{ .edit_custom = k };
                     return .{ .item = .{ .custom = k } };
                 },
                 .hint => {},
@@ -280,6 +278,17 @@ fn drawSave(ed: *const Editor, b: *gpu.Batch, l: Layout, r: [4]f32, d: f32) void
         .new, .unsaved => drawButton(b, l, r, "SAVE", theme.toggle_on, hovering(ed, .save_challenge), d),
         .saved => drawButton(b, l, r, "SAVED", theme.overlay0, false, d),
         .failing, .none => drawButton(b, l, r, "SAVE", theme.surface1, false, d),
+    }
+}
+
+/// A component's delete button: X, then DEL once clicked (a second click
+/// deletes).
+fn drawDelete(ed: *const Editor, b: *gpu.Batch, l: Layout, r: [4]f32, item: Item, h: Editor.UiHit, d: f32) void {
+    if (std.meta.eql(ed.pending_delete, @as(?Item, item))) {
+        drawButton(b, l, r, "DEL", theme.red, true, d);
+    } else {
+        const dh = hovering(ed, h);
+        drawButton(b, l, r, "X", if (dh) theme.red else theme.overlay0, dh, d);
     }
 }
 
@@ -358,28 +367,25 @@ pub fn draw(ed: *const Editor, b: *gpu.Batch) void {
         .component => |id| {
             var buf: [16]u8 = undefined;
             const gates = std.fmt.bufPrint(&buf, "{d}N", .{ed.blueprints[id].?.gates()}) catch "";
+            const del = deleteButton(p, i, d);
             const edit = editButton(p, i, d);
             const editing = activeChallenge(ed) == id;
-            drawRow(ed, b, p, i, .{ .component = id }, challenge.list[id].name, if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + @round(4 * d));
+            drawRow(ed, b, p, i, .{ .component = id }, challenge.list[id].name, if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + del[2] + @round(8 * d));
             const h = hovering(ed, .{ .edit_component = id });
             drawButton(b, p, edit, "EDIT", if (h) theme.accent else theme.subtext, h, d);
+            drawDelete(ed, b, p, del, .{ .component = id }, .{ .delete_component = id }, d);
         },
         .custom => |k| {
             const cc = &ed.customs.items[k];
             var buf: [16]u8 = undefined;
             const gates = std.fmt.bufPrint(&buf, "{d}N", .{cc.bp.gates()}) catch "";
             const del = deleteButton(p, i, d);
-            const edit = customEditButton(p, i, d);
+            const edit = editButton(p, i, d);
             const editing = if (ed.activeCustom()) |board| std.mem.eql(u8, protocol.nameSlice(&board.name), cc.nameText()) else false;
             drawRow(ed, b, p, i, .{ .custom = k }, cc.nameText(), if (editing) theme.accent else theme.text, gates, theme.overlay0, edit[2] + del[2] + @round(8 * d));
             const eh = hovering(ed, .{ .edit_custom = k });
             drawButton(b, p, edit, "EDIT", if (eh) theme.accent else theme.subtext, eh, d);
-            const dh = hovering(ed, .{ .delete_custom = k });
-            if (ed.pending_delete == k) {
-                drawButton(b, p, del, "DEL", theme.red, true, d);
-            } else {
-                drawButton(b, p, del, "X", if (dh) theme.red else theme.overlay0, dh, d);
-            }
+            drawDelete(ed, b, p, del, .{ .custom = k }, .{ .delete_custom = k }, d);
         },
     };
 }
