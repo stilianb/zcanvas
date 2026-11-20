@@ -1,8 +1,8 @@
 // Thin browser shim. App logic lives in Zig (client.wasm), rendering happens
 // on the GPU via WebGL2. This file is deliberately generic: shader sources,
 // the uniform block and the instance layout all come from Zig. It only
-// forwards DOM events in, uploads the bytes Zig prepared, issues two draw
-// calls, and owns the WebSocket.
+// forwards DOM events in, uploads the bytes Zig prepared, draws the grid and
+// the sprite ranges, and owns the WebSocket.
 
 const canvas = document.getElementById("canvas");
 const decoder = new TextDecoder();
@@ -89,27 +89,91 @@ gl.bufferData(gl.UNIFORM_BUFFER, wasm.uniformsSize(), gl.DYNAMIC_DRAW);
 gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
 
 const emptyVao = gl.createVertexArray();
-const spriteVao = gl.createVertexArray();
-const instanceBuffer = gl.createBuffer();
-gl.bindVertexArray(spriteVao);
-gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+const spriteVaos = [0, 1, 2, 3].map(() => gl.createVertexArray());
+const instanceBuffers = [0, 1, 2, 3].map(() => gl.createBuffer());
+const instanceCaps = [0, 0, 0, 0];
 {
   const stride = wasm.instanceStride();
   const desc = new Uint32Array(wasm.memory.buffer, wasm.attribsPtr(), wasm.attribsCount() * 4);
-  for (let i = 0; i < desc.length; i += 4) {
-    const [loc, n, format, offset] = desc.subarray(i, i + 4);
-    gl.enableVertexAttribArray(loc);
-    if (format === 0) gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride, offset);
-    else if (format === 1) gl.vertexAttribPointer(loc, n, gl.UNSIGNED_BYTE, true, stride, offset);
-    else if (format === 2) gl.vertexAttribIPointer(loc, n, gl.UNSIGNED_BYTE, stride, offset);
-    else gl.vertexAttribIPointer(loc, n, gl.UNSIGNED_INT, stride, offset);
-    gl.vertexAttribDivisor(loc, 1);
+  for (let b = 0; b < 4; b++) {
+    gl.bindVertexArray(spriteVaos[b]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffers[b]);
+    for (let i = 0; i < desc.length; i += 4) {
+      const [loc, n, format, offset] = desc.subarray(i, i + 4);
+      gl.enableVertexAttribArray(loc);
+      if (format === 0) gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride, offset);
+      else if (format === 1) gl.vertexAttribPointer(loc, n, gl.UNSIGNED_BYTE, true, stride, offset);
+      else if (format === 2) gl.vertexAttribIPointer(loc, n, gl.UNSIGNED_BYTE, stride, offset);
+      else gl.vertexAttribIPointer(loc, n, gl.UNSIGNED_INT, stride, offset);
+      gl.vertexAttribDivisor(loc, 1);
+    }
   }
 }
 gl.bindVertexArray(null);
 gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied alpha
 
-let instanceCount = 0;
+let scene = null;
+
+function ensureScene() {
+  if (scene && scene.w === canvas.width && scene.h === canvas.height) return scene;
+  if (scene) {
+    gl.deleteFramebuffer(scene.fbo);
+    gl.deleteTexture(scene.tex);
+  }
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  scene = ok ? { fbo, tex, w: canvas.width, h: canvas.height } : null;
+  return scene;
+}
+
+function uploadRange(i) {
+  const n = wasm.rangeCount(i);
+  const stride = wasm.instanceStride();
+  gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffers[i]);
+  if (n === 0) return;
+  const data = bytes(wasm.rangePtr(i), n * stride);
+  if (n > instanceCaps[i]) {
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    instanceCaps[i] = n;
+  } else {
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+  }
+}
+
+function drawRange(i) {
+  const n = wasm.rangeCount(i);
+  if (n === 0) return;
+  gl.bindVertexArray(spriteVaos[i]);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+}
+
+function drawGrid() {
+  gl.disable(gl.BLEND);
+  gl.useProgram(gridProgram);
+  gl.bindVertexArray(emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function drawSprites(from, to) {
+  gl.enable(gl.BLEND);
+  gl.useProgram(spriteProgram);
+  for (let i = from; i < to; i++) drawRange(i);
+}
+
+function blitScene() {
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, scene.fbo);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  gl.blitFramebuffer(0, 0, scene.w, scene.h, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+}
 
 // ---- sizing (exact device pixels when the browser reports them) ----
 
@@ -126,25 +190,30 @@ new ResizeObserver(([entry]) => {
 function frame(t) {
   const r = wasm.frame(t);
   if (r & 2) {
-    instanceCount = wasm.instancesCount();
-    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, bytes(wasm.instancesPtr(), instanceCount * wasm.instanceStride()), gl.DYNAMIC_DRAW);
+    if (r & 16) uploadRange(0);
+    if (r & 32) uploadRange(1);
+    if (r & 64) uploadRange(2);
+    if (r & 128) uploadRange(3);
   }
   if (r & 1) {
     gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, bytes(wasm.uniformsPtr(), wasm.uniformsSize()));
     gl.viewport(0, 0, canvas.width, canvas.height);
-
-    gl.disable(gl.BLEND);
-    gl.useProgram(gridProgram);
-    gl.bindVertexArray(emptyVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    if (instanceCount > 0) {
-      gl.enable(gl.BLEND);
-      gl.useProgram(spriteProgram);
-      gl.bindVertexArray(spriteVao);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instanceCount);
+    const cached = (r & 4) && ensureScene();
+    if (cached) {
+      blitScene();
+      drawSprites(2, 4);
+    } else if (ensureScene()) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      drawGrid();
+      drawSprites(0, 2);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      blitScene();
+      drawSprites(2, 4);
+    } else {
+      drawGrid();
+      drawSprites(0, 4);
     }
   }
   requestAnimationFrame(frame);

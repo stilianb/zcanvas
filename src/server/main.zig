@@ -11,8 +11,15 @@ const log = std.log.scoped(.server);
 const assets = [_]struct { path: []const u8, body: []const u8, mime: []const u8 }{
     .{ .path = "/", .body = @embedFile("index.html"), .mime = "text/html; charset=utf-8" },
     .{ .path = "/main.js", .body = @embedFile("main.js"), .mime = "text/javascript" },
-    .{ .path = "/client.wasm", .body = @embedFile("client.wasm"), .mime = "application/wasm" },
 };
+
+const wasm_bytes = @embedFile("client.wasm");
+var wasm_url_buf: [48]u8 = undefined;
+var wasm_url: []const u8 = "/client.wasm";
+
+fn initWasmUrl() void {
+    wasm_url = std.fmt.bufPrint(&wasm_url_buf, "/c/{x}.wasm", .{std.hash.Wyhash.hash(0, wasm_bytes)}) catch "/client.wasm";
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -43,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
 
     var room: Room = .{ .gpa = gpa, .io = io };
     defer room.deinit();
+    initWasmUrl();
 
     var group: Io.Group = .init;
     defer group.cancel(io);
@@ -109,6 +117,20 @@ fn handleConnection(room: *Room, stream: Io.net.Stream) void {
 fn serveStatic(request: *http.Server.Request) !void {
     const target = request.head.target;
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    if (std.mem.eql(u8, path, wasm_url)) {
+        return request.respond(wasm_bytes, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/wasm" },
+            .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" },
+        } });
+    }
+    // The unhashed path stays revalidated. It is not the URL the page loads.
+    if (std.mem.eql(u8, path, "/client.wasm")) {
+        return request.respond(wasm_bytes, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/wasm" },
+            .{ .name = "cache-control", .value = "no-cache" },
+        } });
+    }
+    if (std.mem.eql(u8, path, "/main.js")) return serveJs(request);
     for (assets) |a| {
         if (std.mem.eql(u8, path, a.path)) {
             return request.respond(a.body, .{ .extra_headers = &.{
@@ -118,6 +140,27 @@ fn serveStatic(request: *http.Server.Request) !void {
         }
     }
     try request.respond("not found\n", .{ .status = .not_found });
+}
+
+fn serveJs(request: *http.Server.Request) !void {
+    const js = @embedFile("main.js");
+    const needle = "fetch(\"client.wasm\")";
+    const headers: http.Server.Request.RespondOptions = .{ .extra_headers = &.{
+        .{ .name = "content-type", .value = "text/javascript" },
+        .{ .name = "cache-control", .value = "no-cache" },
+    } };
+    const at = std.mem.indexOf(u8, js, needle) orelse return request.respond(js, headers);
+    var repl: [80]u8 = undefined;
+    const rel = if (wasm_url.len > 0 and wasm_url[0] == '/') wasm_url[1..] else wasm_url;
+    const repl_s = std.fmt.bufPrint(&repl, "fetch(\"{s}\")", .{rel}) catch return request.respond(js, headers);
+    var buf: [32 * 1024]u8 = undefined;
+    const n = at + repl_s.len + (js.len - at - needle.len);
+    if (n > buf.len) return request.respond(js, headers);
+    @memcpy(buf[0..at], js[0..at]);
+    @memcpy(buf[at..][0..repl_s.len], repl_s);
+    const tail = js[at + needle.len ..];
+    @memcpy(buf[at + repl_s.len ..][0..tail.len], tail);
+    return request.respond(buf[0..n], headers);
 }
 
 fn serveSocket(room: *Room, ws: *http.Server.WebSocket, stream: Io.net.Stream) void {

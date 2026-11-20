@@ -45,9 +45,21 @@ export fn resize(w: f32, h: f32, dpr: f32) void {
     editor.resize(w, h, dpr);
 }
 
-/// Returns `Editor.FrameResult` bits: 1 = draw, 2 = re-upload instances.
+/// Returns `Editor.FrameResult` bits: 1 = draw, 2 = upload, 4 = cursors only,
+/// 8 = recache the scene, then one bit per instance range.
 export fn frame(now_ms: f64) u32 {
     return @bitCast(editor.frame(now_ms));
+}
+
+export fn rangePtr(i: u32) [*]const gpu.Instance {
+    const items = editor.batch.ranges[@min(i, 3)].items;
+    if (items.len == 0) return @ptrFromInt(4);
+    return items.ptr;
+}
+
+export fn rangeCount(i: u32) usize {
+    if (i > 3) return 0;
+    return editor.batch.ranges[i].items.len;
 }
 
 // ---- GPU data (layout described here so the shim stays generic) ----
@@ -66,14 +78,6 @@ export fn uniformsPtr() *const gpu.Frame {
 
 export fn uniformsSize() usize {
     return @sizeOf(gpu.Frame);
-}
-
-export fn instancesPtr() [*]const gpu.Instance {
-    return editor.batch.items.items.ptr;
-}
-
-export fn instancesCount() usize {
-    return editor.batch.items.items.len;
 }
 
 export fn instanceStride() usize {
