@@ -14,6 +14,7 @@ const theme = @import("../theme.zig");
 pub const tool: Tool = .{
     .name = "toggle",
     .hint = "T",
+    .help = "CLICK: PLACE/FLIP  RIGHT: ERASE",
     .css_cursor = "crosshair",
     .drawIcon = drawIcon,
     .pointerDown = pointerDown,

@@ -21,6 +21,7 @@ const Tile = @import("shared").protocol.Tile;
 pub const tool: Tool = .{
     .name = "wire",
     .hint = "W",
+    .help = "SHIFT: PASS UNDER  1-8: COLOR  RIGHT: ERASE",
     .css_cursor = "crosshair",
     .drawIcon = drawIcon,
     .pointerDown = pointerDown,

@@ -37,6 +37,7 @@ const bindings = @import("bindings.zig");
 const theme = @import("theme.zig");
 const Tool = @import("Tool.zig");
 const platform = @import("platform.zig");
+const presence = @import("presence.zig");
 
 const Editor = @This();
 
@@ -132,6 +133,22 @@ gate_rot: gate.Rot = 0,
 /// previews, e.g. Shift = place wire under).
 mods: input.Mods = .{},
 
+/// Everyone connected, us included (the server's `users` message), with
+/// their display names. Unlike `remote`, includes users whose pointer is
+/// off the canvas.
+users: std.AutoArrayHashMapUnmanaged(u32, protocol.UserName) = .empty,
+/// Our display name (kept in browser storage, see presence.zig).
+my_name: protocol.UserName = @splat(0),
+/// Keys typed go to `my_name` (click "YOU: ..." in the status bar).
+user_name_focus: bool = false,
+/// The remote user the camera stays centered on. Any manual pan or zoom
+/// stops it.
+following: ?u32 = null,
+/// The help overlay (? key or the toolbar's ? button) is up.
+help_open: bool = false,
+/// Length of the "YOU: NAME" prefix of `status_buf` (clickable).
+status_name_len: usize = 0,
+
 // ---- GPU state ----
 frame_uniforms: gpu.Frame = undefined,
 batch: gpu.Batch,
@@ -145,7 +162,7 @@ animate_until: f64 = 0,
 epoch: f64 = 0,
 now: f64 = 0,
 last_time: f64 = 0,
-status_buf: [96]u8 = undefined,
+status_buf: [192]u8 = undefined,
 status_len: usize = 0,
 
 css_cursor: []const u8 = "",
@@ -1258,6 +1275,8 @@ pub fn onDisconnected(ed: *Editor) void {
     ed.connected = false;
     ed.my_id = 0;
     ed.remote.clearRetainingCapacity();
+    ed.users.clearRetainingCapacity();
+    ed.following = null;
     ed.rebuild();
 }
 
@@ -1286,6 +1305,15 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
             var links = protocol.readSlice(protocol.Link, rest);
             while (links.next()) |l| ed.links.put(ed.gpa, l, {}) catch {};
             ed.power_dirty = true;
+            ed.sendName();
+        },
+        .users => {
+            var it = protocol.decodeUsers(payload) orelse return;
+            ed.users.clearRetainingCapacity();
+            while (it.next()) |u| ed.users.put(ed.gpa, u.user, u.name) catch {};
+            if (ed.following) |id| if (!ed.users.contains(id)) {
+                ed.following = null;
+            };
         },
         .tile => {
             const op = protocol.read(protocol.TileOp, payload) orelse return;
@@ -1346,10 +1374,87 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
         .user_left => {
             const id = protocol.read(u32, payload) orelse return;
             _ = ed.remote.swapRemove(id);
+            _ = ed.users.swapRemove(id);
+            if (ed.following == id) ed.following = null;
         },
         _ => return,
     }
     ed.rebuild();
+}
+
+// ============================================================
+// Presence: names, the user list, following
+// ============================================================
+
+/// Load our display name from browser storage (sent on every welcome).
+pub fn loadName(ed: *Editor) void {
+    const text = platform.storeGet(ed.gpa, presence.store_key) orelse return;
+    defer ed.gpa.free(text);
+    ed.my_name = presence.parseStored(text);
+}
+
+fn sendName(ed: *Editor) void {
+    if (!ed.connected or ed.my_id == 0) return;
+    var buf: [1 + @sizeOf(protocol.UserName)]u8 = undefined;
+    platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.set_name), ed.my_name));
+}
+
+/// Users connected besides us.
+pub fn othersCount(ed: *const Editor) usize {
+    return ed.users.count() - @intFromBool(ed.users.contains(ed.my_id));
+}
+
+/// What to call `user` (their name, or "USER n").
+pub fn userLabel(ed: *const Editor, buf: []u8, user: u32) []const u8 {
+    if (user == ed.my_id) return presence.label(buf, user, &ed.my_name);
+    return presence.label(buf, user, ed.users.getPtr(user));
+}
+
+/// A key typed while our name has focus: name characters and Backspace edit
+/// it (stored and sent at once); Enter / Escape end editing.
+fn typeUserName(ed: *Editor, k: input.Key) bool {
+    if (!ed.user_name_focus or k.mods.primary() or k.mods.alt) return false;
+    if (std.mem.eql(u8, k.key, "Enter") or std.mem.eql(u8, k.key, "Escape")) {
+        ed.user_name_focus = false;
+    } else {
+        const before = ed.my_name;
+        if (!presence.editName(&ed.my_name, k.key)) return false;
+        if (!std.mem.eql(u8, &before, &ed.my_name)) {
+            platform.storeSet(presence.store_key, protocol.userNameSlice(&ed.my_name));
+            ed.sendName();
+        }
+    }
+    ed.rebuild();
+    return true;
+}
+
+/// Start following `user`, or stop if we already are.
+fn toggleFollow(ed: *Editor, user: u32) void {
+    ed.following = if (ed.following == user) null else user;
+    if (ed.following != null) ed.camera.stop();
+    ed.rebuild();
+}
+
+/// A manual pan or zoom: the user takes the camera back.
+fn stopFollowing(ed: *Editor) void {
+    if (ed.following == null) return;
+    ed.following = null;
+    ed.rebuild();
+}
+
+/// Keep the followed cursor centered (it stays put while their pointer is
+/// off the canvas).
+fn updateFollow(ed: *Editor) void {
+    const id = ed.following orelse return;
+    const rc = ed.remote.get(id) orelse return;
+    const p = rc.at(ed.now);
+    const s = ed.camera.scale();
+    const x = p[0] - ed.width / 2 / s;
+    const y = p[1] - ed.height / 2 / s;
+    if (x == ed.camera.x and y == ed.camera.y) return;
+    ed.camera.x = x;
+    ed.camera.y = y;
+    ed.needs_redraw = true;
 }
 
 /// Tell the server where our cursor is, if it changed. Runs once per frame,
@@ -1390,6 +1495,16 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
     ed.setMods(mods);
     if (ed.pointer_owner != null or ed.pointer_on_toolbar or ed.ui_drag != null) return; // already pressed
 
+    // The help overlay: any press closes it (and does nothing else).
+    if (ed.help_open) {
+        ed.help_open = false;
+        ed.pointer_on_toolbar = true;
+        ed.rebuild();
+        return;
+    }
+    if (ed.user_name_focus) ed.rebuild();
+    ed.user_name_focus = false;
+
     // Any press ends name editing and cancels a half-done delete (unless
     // it's on the name field / that delete button again).
     const pending = ed.pending_delete;
@@ -1418,6 +1533,9 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
                 .new_custom => _ = ed.newCustomBoard(),
                 .custom_name => ed.name_focus = ed.activeCustom() != null,
                 .add_pin => |kind| _ = ed.addCustomPin(kind),
+                .help => ed.help_open = true,
+                .user_name => ed.user_name_focus = ed.my_id != 0,
+                .follow => |user| ed.toggleFollow(user),
                 .panel => {},
             }
             ed.pointer_on_toolbar = true;
@@ -1434,6 +1552,7 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
     };
     const id = override orelse ed.tool();
     ed.pointer_owner = id;
+    if (id == .pan) ed.stopFollowing();
     tools.get(id).pointerDown(ed, ed.makePointer(sx, sy, button, mods, t));
 }
 
@@ -1507,6 +1626,7 @@ pub fn wheel(ed: *Editor, sx: f32, sy: f32, dx: f32, dy: f32, mods: input.Mods) 
     // Mouse-wheel notches are big discrete jumps: ease them. Trackpads send
     // a stream of small deltas that already look smooth: apply directly.
     const notch = @max(@abs(dx), @abs(dy)) >= bindings.wheel.notch_threshold * ed.camera.dpr;
+    ed.stopFollowing();
     switch (action) {
         .pan => {
             const d: [2]f32 = if (mods.shift and dx == 0) .{ -dy, 0 } else .{ -dx, -dy };
@@ -1523,8 +1643,15 @@ pub fn wheel(ed: *Editor, sx: f32, sy: f32, dx: f32, dy: f32, mods: input.Mods) 
 /// Returns true if the key was handled (JS then calls preventDefault).
 pub fn keyDown(ed: *Editor, k: input.Key) bool {
     ed.setMods(k.mods);
-    // While the custom board's name has focus, typing goes there (before
-    // tool shortcuts, which are letters too).
+    // The help overlay closes on Escape or "?" (before Escape's usual cancel).
+    if (ed.help_open and (std.mem.eql(u8, k.key, "Escape") or std.mem.eql(u8, k.key, "?"))) {
+        ed.help_open = false;
+        ed.rebuild();
+        return true;
+    }
+    // While a name has focus, typing goes there (before tool shortcuts,
+    // which are letters too).
+    if (ed.typeUserName(k)) return true;
     if (ed.typeName(k)) return true;
     for (bindings.keys) |b| {
         if (!bindings.match(b, k)) continue;
@@ -1576,10 +1703,26 @@ fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
             ed.rebuild();
         },
         .play => |instant| if (!k.repeat) ed.togglePlay(instant),
-        .zoom_in => ed.camera.zoomSmooth(cx, cy, 1.25),
-        .zoom_out => ed.camera.zoomSmooth(cx, cy, 0.8),
-        .zoom_reset => ed.camera.zoomTo(cx, cy, 1),
-        .home => ed.camera = .{ .dpr = ed.camera.dpr },
+        .zoom_in => {
+            ed.stopFollowing();
+            ed.camera.zoomSmooth(cx, cy, 1.25);
+        },
+        .zoom_out => {
+            ed.stopFollowing();
+            ed.camera.zoomSmooth(cx, cy, 0.8);
+        },
+        .zoom_reset => {
+            ed.stopFollowing();
+            ed.camera.zoomTo(cx, cy, 1);
+        },
+        .home => {
+            ed.stopFollowing();
+            ed.camera = .{ .dpr = ed.camera.dpr };
+        },
+        .help => if (!k.repeat) {
+            ed.help_open = !ed.help_open;
+            ed.rebuild();
+        },
     }
     ed.redraw();
 }
@@ -1615,6 +1758,7 @@ pub fn frame(ed: *Editor, now: f64) FrameResult {
     }
 
     if (ed.camera.update(dt, bindings.camera.motion)) ed.needs_redraw = true;
+    ed.updateFollow();
     ed.flush();
     ed.updateHover();
     ed.updateStatus();
@@ -1670,18 +1814,29 @@ fn fillUniforms(ed: *Editor) void {
 }
 
 fn updateStatus(ed: *Editor) void {
-    var buf: [96]u8 = undefined;
+    var buf: [192]u8 = undefined;
+    var name_len: usize = 0;
     const msg = if (!ed.connected)
         "OFFLINE - RECONNECTING"
     else if (ed.my_id == 0)
         "CONNECTING"
-    else
-        std.fmt.bufPrint(&buf, "YOU: USER {d}   {d} OTHERS   {d}%   TOOL: {s}", .{
-            ed.my_id,
-            ed.remote.count(),
-            @as(u32, @intFromFloat(@round(ed.camera.zoom * 100))),
-            tools.get(ed.tool()).name,
-        }) catch "";
+    else blk: {
+        var w: std.Io.Writer = .fixed(&buf);
+        var lb: [16]u8 = undefined;
+        var ob: [24]u8 = undefined;
+        const tl = tools.get(ed.tool());
+        // "YOU: NAME" (click to edit; "_" marks the caret while typing).
+        w.print("YOU: {s}", .{ed.userLabel(&lb, ed.my_id)}) catch {};
+        if (ed.user_name_focus) w.writeAll("_") catch {};
+        name_len = w.end;
+        w.print("   {s}", .{presence.othersLabel(&ob, ed.othersCount())}) catch {};
+        if (ed.following) |id| w.print("   FOLLOWING {s}", .{ed.userLabel(&lb, id)}) catch {};
+        w.print("   {d}%   TOOL: {s}", .{ @as(u32, @intFromFloat(@round(ed.camera.zoom * 100))), tl.name }) catch {};
+        const hint = if (ed.user_name_focus) "TYPE YOUR NAME  ENTER: DONE" else tl.help;
+        if (hint.len > 0) w.print("   {s}", .{hint}) catch {};
+        break :blk w.buffered();
+    };
+    ed.status_name_len = name_len;
     if (std.mem.eql(u8, msg, ed.status_buf[0..ed.status_len])) return;
     @memcpy(ed.status_buf[0..msg.len], msg);
     ed.status_len = msg.len;
@@ -1781,29 +1936,229 @@ fn buildBatch(ed: *Editor) void {
         b.cursor(anchor, color, d);
 
         var label_buf: [24]u8 = undefined;
-        const label = std.fmt.bufPrint(&label_buf, "USER {d}", .{user}) catch continue;
-        const pad = @round(3 * d);
-        const off: [2]f32 = .{ @round(12 * d), @round(18 * d) };
-        b.rect(anchor, off, .{ font.width(label, cell) + 2 * pad, font.height(cell) + 2 * pad }, @round(3 * d), color);
-        b.text(anchor, .{ off[0] + pad, off[1] + pad }, cell, label, theme.crust);
+        const label = ed.userLabel(&label_buf, user);
+        const r = ed.cursorLabelRect(label);
+        b.rect(anchor, .{ r[0], r[1] }, .{ r[2], r[3] }, @round(3 * d), color);
+        if (ed.following == user) {
+            // Followed: an underline in the label.
+            b.rect(anchor, .{ r[0] + r[4], r[1] + r[3] - @max(1, @round(d)) - @round(d) }, .{ r[2] - 2 * r[4], @max(1, @round(d)) }, 0, theme.crust);
+        }
+        b.text(anchor, .{ r[0] + r[4], r[1] + r[4] }, cell, label, theme.crust);
     }
 
     // Status bar (screen space, bottom-left).
     const status = ed.status_buf[0..ed.status_len];
-    const margin = @round(12 * d);
-    const pad = @round(6 * d);
-    const th = font.height(cell);
-    const swatch: f32 = if (ed.my_id != 0) th + pad else 0;
-    const box_w = swatch + font.width(status, cell) + 2 * pad;
-    const box_h = th + 2 * pad;
-    const origin: gpu.Anchor = .{ .screen = .{ margin, ed.height - margin - box_h } };
-    b.rect(origin, .{ 0, 0 }, .{ box_w, box_h }, @round(4 * d), theme.mantle);
-    if (ed.my_id != 0) b.rect(origin, .{ pad, pad }, .{ th, th }, @round(d), theme.userColor(ed.my_id));
-    b.text(origin, .{ pad + swatch, pad }, cell, status, if (ed.connected) theme.subtext else theme.red);
+    const sb = ed.statusBox();
+    const origin: gpu.Anchor = .{ .screen = .{ sb.x, sb.y } };
+    b.rect(origin, .{ 0, 0 }, .{ sb.w, sb.h }, @round(4 * d), theme.mantle);
+    if (ed.user_name_focus or std.meta.eql(ed.toolbar_hover, @as(?UiHit, .user_name))) {
+        b.rect(origin, .{ 0, 0 }, .{ sb.name_w, sb.h }, @round(4 * d), theme.surface0);
+    }
+    if (ed.my_id != 0) b.rect(origin, .{ sb.pad, sb.pad }, .{ sb.th, sb.th }, @round(d), theme.userColor(ed.my_id));
+    b.text(origin, .{ sb.pad + sb.swatch, sb.pad }, cell, status, if (ed.connected) theme.subtext else theme.red);
+    ed.drawPresenceList(sb);
 
     ed.drawToolbar();
     ed.drawOptionsBar();
     panels.draw(ed, b);
+    ed.drawTooltip();
+    ed.drawHelp();
+}
+
+/// A remote cursor's label relative to the cursor tip (screen px):
+/// x, y, w, h, padding.
+fn cursorLabelRect(ed: *const Editor, label: []const u8) [5]f32 {
+    const d = ed.camera.dpr;
+    const cell = @max(1, @round(2 * d));
+    const pad = @round(3 * d);
+    return .{ @round(12 * d), @round(18 * d), font.width(label, cell) + 2 * pad, font.height(cell) + 2 * pad, pad };
+}
+
+/// The remote cursor whose label is under screen point (sx, sy).
+fn cursorLabelHit(ed: *const Editor, sx: f32, sy: f32) ?u32 {
+    var i = ed.remote.count();
+    while (i > 0) {
+        i -= 1; // topmost (drawn last) first
+        const user = ed.remote.keys()[i];
+        const p = ed.remote.values()[i].at(ed.now);
+        const tip = ed.camera.toScreen(p[0], p[1]);
+        var buf: [24]u8 = undefined;
+        const r = ed.cursorLabelRect(ed.userLabel(&buf, user));
+        if (inRect(sx, sy, @round(tip[0]) + r[0], @round(tip[1]) + r[1], r[2], r[3])) return user;
+    }
+    return null;
+}
+
+const StatusBox = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad: f32,
+    /// Text height and the swatch's share of the width.
+    th: f32,
+    swatch: f32,
+    /// Width of the clickable "YOU: NAME" part.
+    name_w: f32,
+};
+
+fn statusBox(ed: *const Editor) StatusBox {
+    const d = ed.camera.dpr;
+    const cell = @max(1, @round(2 * d));
+    const margin = @round(12 * d);
+    const pad = @round(6 * d);
+    const th = font.height(cell);
+    const swatch: f32 = if (ed.my_id != 0) th + pad else 0;
+    const status = ed.status_buf[0..ed.status_len];
+    const h = th + 2 * pad;
+    const name = status[0..@min(ed.status_name_len, status.len)];
+    return .{
+        .x = margin,
+        .y = ed.height - margin - h,
+        .w = swatch + font.width(status, cell) + 2 * pad,
+        .h = h,
+        .pad = pad,
+        .th = th,
+        .swatch = swatch,
+        .name_w = if (name.len > 0) swatch + font.width(name, cell) + 2 * pad else 0,
+    };
+}
+
+/// Most users listed above the status bar.
+const max_listed_users = 8;
+
+/// Row `i` (0 = bottom) of the presence list above the status bar.
+fn presenceRow(ed: *const Editor, sb: StatusBox, i: usize, label: []const u8) [4]f32 {
+    const d = ed.camera.dpr;
+    const cell = @max(1, @round(2 * d));
+    const gap = @round(4 * d);
+    const fi: f32 = @floatFromInt(i + 1);
+    return .{ sb.x, sb.y - fi * (sb.h + gap), sb.th + 3 * sb.pad + font.width(label, cell), sb.h };
+}
+
+/// Other connected users, bottom-up above the status bar (whether or not
+/// their pointer is on the canvas); click one to follow them.
+fn drawPresenceList(ed: *Editor, sb: StatusBox) void {
+    const b = &ed.batch;
+    const d = ed.camera.dpr;
+    const cell = @max(1, @round(2 * d));
+    var row: usize = 0;
+    for (ed.users.keys()) |user| {
+        if (user == ed.my_id) continue;
+        if (row == max_listed_users) break;
+        var buf: [24]u8 = undefined;
+        const label = ed.userLabel(&buf, user);
+        const r = ed.presenceRow(sb, row, label);
+        row += 1;
+        const at: gpu.Anchor = .{ .screen = .{ r[0], r[1] } };
+        const followed = ed.following == user;
+        const hovered = std.meta.eql(ed.toolbar_hover, @as(?UiHit, .{ .follow = user }));
+        b.rect(at, .{ 0, 0 }, .{ r[2], r[3] }, @round(4 * d), if (followed) theme.accent else if (hovered) theme.surface0 else theme.mantle);
+        b.rect(at, .{ sb.pad, sb.pad }, .{ sb.th, sb.th }, @round(d), theme.userColor(user));
+        b.text(at, .{ 2 * sb.pad + sb.th, sb.pad }, cell, label, if (followed) theme.crust else theme.subtext);
+    }
+}
+
+fn presenceHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
+    const sb = ed.statusBox();
+    if (ed.my_id != 0 and inRect(sx, sy, sb.x, sb.y, sb.name_w, sb.h)) return .user_name;
+    var row: usize = 0;
+    for (ed.users.keys()) |user| {
+        if (user == ed.my_id) continue;
+        if (row == max_listed_users) break;
+        var buf: [24]u8 = undefined;
+        const r = ed.presenceRow(sb, row, ed.userLabel(&buf, user));
+        row += 1;
+        if (inRect(sx, sy, r[0], r[1], r[2], r[3])) return .{ .follow = user };
+    }
+    if (ed.cursorLabelHit(sx, sy)) |user| return .{ .follow = user };
+    return null;
+}
+
+/// The hovered toolbar button's name and key, e.g. "WIRE (W)", under it.
+fn drawTooltip(ed: *Editor) void {
+    const hover = ed.toolbar_hover orelse return;
+    if (ed.ui_drag != null or ed.help_open) return;
+    const t = ed.toolbar();
+    var buf: [32]u8 = undefined;
+    const slot: usize, const text: []const u8 = switch (hover) {
+        .tool => |i| blk: {
+            const tl = tools.get(bindings.toolbar[i]);
+            var w: std.Io.Writer = .fixed(&buf);
+            for (tl.name) |c| w.writeByte(std.ascii.toUpper(c)) catch {};
+            if (tl.hint.len > 0) w.print(" ({s})", .{tl.hint}) catch {};
+            break :blk .{ i, w.buffered() };
+        },
+        .help => .{ bindings.toolbar.len, "HELP (?)" },
+        else => return,
+    };
+    const b = &ed.batch;
+    const d = ed.camera.dpr;
+    const cell = @max(1, @round(2 * d));
+    const pad = @round(5 * d);
+    const p = t.button(slot);
+    const w = font.width(text, cell) + 2 * pad;
+    const h = font.height(cell) + 2 * pad;
+    const x = @round(p[0] + t.btn / 2 - w / 2);
+    const y = t.y + t.height() + @round(6 * d);
+    const at: gpu.Anchor = .{ .screen = .{ x, y } };
+    b.rect(at, .{ 0, 0 }, .{ w, h }, @round(4 * d), theme.surface1);
+    b.text(at, .{ pad, pad }, cell, text, theme.text);
+}
+
+/// The controls (generated from bindings.zig), centered over everything.
+fn drawHelp(ed: *Editor) void {
+    if (!ed.help_open) return;
+    var text_buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text_buf);
+    bindings.writeHelp(&w) catch {};
+    const text = w.buffered();
+
+    const b = &ed.batch;
+    const d = ed.camera.dpr;
+    const cell = @max(2, @round(2 * d));
+    const line_h = font.height(cell) + @round(6 * d);
+    const pad = @round(16 * d);
+    const gap = @round(16 * d);
+    const title = "CONTROLS";
+    const title_h = font.height(cell) + @round(12 * d);
+
+    var n: usize = 0;
+    var key_w: f32 = 0;
+    var what_w: f32 = 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse line.len;
+        key_w = @max(key_w, font.width(line[0..tab], cell));
+        what_w = @max(what_w, font.width(line[@min(tab + 1, line.len)..], cell));
+        n += 1;
+    }
+    if (n == 0) return;
+    // As many columns as it takes to fit the screen's height.
+    const avail = ed.height - 2 * pad - title_h - @round(24 * d);
+    const per_col: usize = @max(1, @min(n, @as(usize, @intFromFloat(@max(1, @floor(avail / line_h))))));
+    const cols = (n + per_col - 1) / per_col;
+    const col_w = key_w + gap + what_w;
+    const fcols: f32 = @floatFromInt(cols);
+    const box_w = 2 * pad + fcols * col_w + (fcols - 1) * 2 * gap;
+    const box_h = 2 * pad + title_h + @as(f32, @floatFromInt(per_col)) * line_h;
+    const x = @round((ed.width - box_w) / 2);
+    const y = @round(@max(0, (ed.height - box_h) / 2));
+    drawPanel(b, x, y, box_w, box_h, d);
+    const at: gpu.Anchor = .{ .screen = .{ x, y } };
+    b.text(at, .{ pad, pad }, cell, title, theme.accent);
+
+    var i: usize = 0;
+    lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| : (i += 1) {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse line.len;
+        const col: f32 = @floatFromInt(i / per_col);
+        const r: f32 = @floatFromInt(i % per_col);
+        const lx = pad + col * (col_w + 2 * gap);
+        const ly = pad + title_h + r * line_h;
+        b.text(at, .{ lx, ly }, cell, line[0..tab], theme.accent);
+        b.text(at, .{ lx + key_w + gap, ly }, cell, line[@min(tab + 1, line.len)..], theme.text);
+    }
 }
 
 /// Draw one tile into the world rect at `pos`. `alpha` < 1 for previews.
@@ -2101,7 +2456,8 @@ const Toolbar = struct {
     pad: f32,
 
     fn width(t: Toolbar) f32 {
-        const n: f32 = @floatFromInt(bindings.toolbar.len);
+        // The tools, then the help button.
+        const n: f32 = @floatFromInt(bindings.toolbar.len + 1);
         return 2 * t.pad + n * t.btn + (n - 1) * t.gap;
     }
 
@@ -2147,6 +2503,12 @@ pub const UiHit = union(enum) {
     add_pin: challenge.PinKind,
     /// Toolbar button (index into `bindings.toolbar`).
     tool: usize,
+    /// The ? button at the toolbar's end: the help overlay.
+    help,
+    /// "YOU: NAME" in the status bar: edit our display name.
+    user_name,
+    /// A remote cursor's label, or a user in the presence list: follow them.
+    follow: u32,
     /// Item in the active tool's options row.
     option: usize,
     /// Panel background between buttons.
@@ -2206,6 +2568,8 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
             const p = t.button(i);
             if (inRect(sx, sy, p[0], p[1], t.btn, t.btn)) return .{ .tool = i };
         }
+        const p = t.button(bindings.toolbar.len);
+        if (inRect(sx, sy, p[0], p[1], t.btn, t.btn)) return .help;
         return .panel;
     }
     if (ed.optionsBar()) |o| {
@@ -2218,6 +2582,7 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
         }
     }
     if (panels.hit(ed, sx, sy)) |h| return h;
+    if (ed.presenceHit(sx, sy)) |h| return h;
     if (ed.boards.items.len > 0 and !ed.boards.items[0].isCustom()) {
         const r = playButton(&ed.boards.items[0]);
         const w = ed.camera.toWorld(sx, sy);
@@ -2239,7 +2604,8 @@ fn drawToolbar(ed: *Editor) void {
     const t = ed.toolbar();
     drawPanel(b, t.x, t.y, t.width(), t.height(), d);
 
-    const hint_cell = @max(1, @round(d));
+    // Key hints at 2 px per font cell (at 1x): legible, still in a corner.
+    const hint_cell = @max(2, @round(2 * d));
     for (bindings.toolbar, 0..) |id, i| {
         const p = t.button(i);
         const tl = tools.get(id);
@@ -2258,6 +2624,17 @@ fn drawToolbar(ed: *Editor) void {
             b.text(at, .{ hx, hy }, hint_cell, tl.hint, if (active) theme.crust else theme.overlay0);
         }
     }
+    // The help button: a big "?".
+    const p = t.button(bindings.toolbar.len);
+    const at: gpu.Anchor = .{ .screen = p };
+    const on = ed.help_open;
+    if (on) {
+        b.rect(at, .{ 0, 0 }, .{ t.btn, t.btn }, @round(6 * d), theme.accent);
+    } else if (std.meta.eql(ed.toolbar_hover, @as(?UiHit, .help))) {
+        b.rect(at, .{ 0, 0 }, .{ t.btn, t.btn }, @round(6 * d), theme.surface0);
+    }
+    const q_cell = @round(t.btn / 9);
+    b.text(at, .{ @round((t.btn - font.width("?", q_cell)) / 2), @round((t.btn - font.height(q_cell)) / 2) }, q_cell, "?", if (on) theme.crust else theme.text);
 }
 
 fn drawOptionsBar(ed: *Editor) void {

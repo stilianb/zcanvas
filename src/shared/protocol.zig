@@ -32,6 +32,9 @@ pub const ClientTag = enum(u8) {
     link = 0x04,
     /// payload: FrameOp
     frame = 0x05,
+    /// payload: exactly one UserName (see `validUserName`): our display
+    /// name; all zeros = none (others show "USER n").
+    set_name = 0x06,
     _,
 };
 
@@ -52,6 +55,9 @@ pub const ServerTag = enum(u8) {
     link = 0x85,
     /// payload: FrameOp (someone else changed a frame)
     frame = 0x86,
+    /// payload: N * UserEntry. Everyone connected (the recipient included),
+    /// sent to all on every join, leave and name change.
+    users = 0x87,
     _,
 };
 
@@ -302,6 +308,57 @@ pub const LinkOp = extern struct {
     _pad: [3]u8 = .{ 0, 0, 0 },
 };
 
+/// Longest display name a user can pick.
+pub const max_user_name_len = 8;
+/// Zero-padded display name: characters from `isNameChar`.
+pub const UserName = [max_user_name_len]u8;
+
+/// A zero-padded user name; null if `s` is too long or has a character the
+/// font lacks. Empty = no name.
+pub fn makeUserName(s: []const u8) ?UserName {
+    if (s.len > max_user_name_len) return null;
+    var n: UserName = @splat(0);
+    for (s, 0..) |c, i| {
+        if (!isNameChar(c)) return null;
+        n[i] = c;
+    }
+    return n;
+}
+
+pub fn userNameSlice(n: *const UserName) []const u8 {
+    return n[0 .. std.mem.indexOfScalar(u8, n, 0) orelse n.len];
+}
+
+/// Whether `n` is a well-formed (possibly empty) zero-padded user name.
+pub fn validUserName(n: *const UserName) bool {
+    const s = userNameSlice(n);
+    for (n[s.len..]) |c| if (c != 0) return false;
+    return makeUserName(s) != null;
+}
+
+/// One connected user in a `users` message.
+pub const UserEntry = extern struct {
+    user: u32,
+    name: UserName = @splat(0),
+};
+
+/// Encode a `users` message into `buf` (needs 1 + entries.len * 12 bytes).
+pub fn encodeUsers(buf: []u8, entries: []const UserEntry) []u8 {
+    const bytes = std.mem.sliceAsBytes(entries);
+    buf[0] = @backingInt(ServerTag.users);
+    @memcpy(buf[1..][0..bytes.len], bytes);
+    return buf[0 .. 1 + bytes.len];
+}
+
+/// Decode a `users` payload (after the tag): null unless it is a whole
+/// number of entries with well-formed names.
+pub fn decodeUsers(payload: []const u8) ?ReadIter(UserEntry) {
+    if (payload.len % @sizeOf(UserEntry) != 0) return null;
+    var it = readSlice(UserEntry, payload);
+    while (it.next()) |e| if (!validUserName(&e.name)) return null;
+    return readSlice(UserEntry, payload);
+}
+
 pub const CursorEntry = extern struct {
     user: u32,
     x: f32,
@@ -392,4 +449,37 @@ test "readSlice iterates entries" {
     try std.testing.expectEqual(@as(u32, 1), it.next().?.user);
     try std.testing.expectEqual(@as(u32, 2), it.next().?.user);
     try std.testing.expectEqual(@as(?CursorEntry, null), it.next());
+}
+
+test "user names" {
+    try std.testing.expect(makeUserName("ADA-1234") != null);
+    try std.testing.expect(makeUserName("") != null);
+    try std.testing.expect(makeUserName("ADA-12345") == null); // 9 chars
+    try std.testing.expect(makeUserName("ada") == null);
+    try std.testing.expect(makeUserName("A B") == null);
+    try std.testing.expect(makeUserName("A?") == null);
+    var n = makeUserName("BOB").?;
+    try std.testing.expectEqualStrings("BOB", userNameSlice(&n));
+    try std.testing.expect(validUserName(&n));
+    n[5] = 'X'; // a gap in the padding
+    try std.testing.expect(!validUserName(&n));
+}
+
+test "users message roundtrip" {
+    const entries = [_]UserEntry{ .{ .user = 1 }, .{ .user = 7, .name = makeUserName("ZED").? } };
+    var buf: [1 + 2 * @sizeOf(UserEntry)]u8 = undefined;
+    const msg = encodeUsers(&buf, &entries);
+    try std.testing.expectEqual(@as(usize, 25), msg.len);
+    try std.testing.expectEqual(@backingInt(ServerTag.users), msg[0]);
+    var it = decodeUsers(msg[1..]).?;
+    try std.testing.expectEqual(@as(u32, 1), it.next().?.user);
+    const z = it.next().?;
+    try std.testing.expectEqual(@as(u32, 7), z.user);
+    try std.testing.expectEqualStrings("ZED", userNameSlice(&z.name));
+    try std.testing.expectEqual(@as(?UserEntry, null), it.next());
+    // Truncated or malformed payloads are rejected.
+    try std.testing.expect(decodeUsers(msg[1 .. msg.len - 1]) == null);
+    buf[1 + 4] = 'a';
+    try std.testing.expect(decodeUsers(msg[1..]) == null);
+    try std.testing.expect(decodeUsers(&.{}) != null);
 }

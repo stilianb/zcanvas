@@ -7,6 +7,7 @@ const bindings = @import("../bindings.zig");
 
 pub const tool: Tool = .{
     .name = "pan",
+    .help = "DRAG: PAN",
     .css_cursor = "grab",
     .pointerDown = pointerDown,
     .pointerMove = pointerMove,

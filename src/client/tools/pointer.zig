@@ -32,6 +32,7 @@ const frame_mod = @import("../frame.zig");
 pub const tool: Tool = .{
     .name = "cursor",
     .hint = "V",
+    .help = "DRAG: SELECT/MOVE  SHIFT: ADD  CTRL+C/V: COPY/PASTE  DEL: DELETE",
     .css_cursor = "default",
     .drawIcon = drawIcon,
     .pointerDown = pointerDown,
