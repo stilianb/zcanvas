@@ -1615,10 +1615,28 @@ pub fn othersCount(ed: *const Editor) usize {
     return ed.users.count() - @intFromBool(ed.users.contains(ed.my_id));
 }
 
-/// What to call `user` (their name, or "USER n").
+/// What to call `user` (their name, or "USER n"; "NAME-n" when another
+/// connected user has the same name).
 pub fn userLabel(ed: *const Editor, buf: []u8, user: u32) []const u8 {
-    if (user == ed.my_id) return presence.label(buf, user, &ed.my_name);
-    return presence.label(buf, user, ed.users.getPtr(user));
+    return presence.labelShared(buf, user, ed.nameOf(user), ed.nameShared(user));
+}
+
+/// `user`'s display name as we know it (ours is `my_name`).
+fn nameOf(ed: *const Editor, user: u32) ?*const protocol.UserName {
+    if (user == ed.my_id) return &ed.my_name;
+    return ed.users.getPtr(user);
+}
+
+/// Whether `user` has a name that another connected user also has.
+fn nameShared(ed: *const Editor, user: u32) bool {
+    const name = ed.nameOf(user) orelse return false;
+    if (protocol.userNameSlice(name).len == 0) return false;
+    if (user != ed.my_id and ed.my_id != 0 and std.mem.eql(u8, name, &ed.my_name)) return true;
+    for (ed.users.keys(), ed.users.values()) |id, other| {
+        if (id == user or id == ed.my_id) continue;
+        if (std.mem.eql(u8, name, &other)) return true;
+    }
+    return false;
 }
 
 /// A key typed while our name has focus: name characters and Backspace edit
@@ -2130,7 +2148,7 @@ fn fillUniforms(ed: *Editor) void {
 
 fn updateStatus(ed: *Editor) void {
     var buf: [192]u8 = undefined;
-    var name_len: usize = 0;
+    var line: StatusLine = .{ .text = "", .name_len = 0 };
     const msg = if (!ed.connected)
         "OFFLINE - RECONNECTING"
     else if (ed.my_id == 0)
@@ -2138,26 +2156,53 @@ fn updateStatus(ed: *Editor) void {
     else if (ed.flashing())
         ed.flash_buf[0..ed.flash_len]
     else blk: {
-        var w: std.Io.Writer = .fixed(&buf);
-        var lb: [16]u8 = undefined;
-        var ob: [24]u8 = undefined;
-        const tl = tools.get(ed.tool());
-        // "YOU: NAME" (click to edit; "_" marks the caret while typing).
-        w.print("YOU: {s}", .{ed.userLabel(&lb, ed.my_id)}) catch {};
-        if (ed.user_name_focus) w.writeAll("_") catch {};
-        name_len = w.end;
-        w.print("   {s}", .{presence.othersLabel(&ob, ed.othersCount())}) catch {};
-        if (ed.following) |id| w.print("   FOLLOWING {s}", .{ed.userLabel(&lb, id)}) catch {};
-        w.print("   {d}%   TOOL: {s}", .{ @as(u32, @intFromFloat(@round(ed.camera.zoom * 100))), tl.name }) catch {};
-        const hint = if (ed.user_name_focus) "TYPE YOUR NAME  ENTER: DONE" else tl.help;
-        if (hint.len > 0) w.print("   {s}", .{hint}) catch {};
-        break :blk w.buffered();
+        // On narrow windows drop the tool hint first, then the zoom and tool.
+        var detail: u8 = 0;
+        line = ed.statusLine(&buf, detail);
+        while (detail < 2 and !ed.statusFits(line.text)) {
+            detail += 1;
+            line = ed.statusLine(&buf, detail);
+        }
+        break :blk line.text;
     };
-    ed.status_name_len = name_len;
+    ed.status_name_len = line.name_len;
     if (std.mem.eql(u8, msg, ed.status_buf[0..ed.status_len])) return;
     @memcpy(ed.status_buf[0..msg.len], msg);
     ed.status_len = msg.len;
     ed.rebuild();
+}
+
+const StatusLine = struct {
+    text: []const u8,
+    /// Length of the clickable "YOU: NAME" prefix.
+    name_len: usize,
+};
+
+/// The status line. `detail` 0 has everything, 1 drops the tool hint, 2
+/// also drops the zoom and tool name.
+fn statusLine(ed: *const Editor, buf: []u8, detail: u8) StatusLine {
+    var w: std.Io.Writer = .fixed(buf);
+    var lb: [24]u8 = undefined;
+    var ob: [24]u8 = undefined;
+    // "YOU: NAME" (click to edit; "_" marks the caret while typing).
+    w.print("YOU: {s}", .{ed.userLabel(&lb, ed.my_id)}) catch {};
+    if (ed.user_name_focus) w.writeAll("_") catch {};
+    const name_len = w.end;
+    w.print("   {s}", .{presence.othersLabel(&ob, ed.othersCount())}) catch {};
+    if (ed.following) |id| w.print("   FOLLOWING {s}", .{ed.userLabel(&lb, id)}) catch {};
+    if (detail < 2) {
+        const tl = tools.get(ed.tool());
+        w.print("   {d}%   TOOL: {s}", .{ @as(u32, @intFromFloat(@round(ed.camera.zoom * 100))), tl.name }) catch {};
+        const hint = if (ed.user_name_focus) "TYPE YOUR NAME  ENTER: DONE" else tl.help;
+        if (detail < 1 and hint.len > 0) w.print("   {s}", .{hint}) catch {};
+    }
+    return .{ .text = w.buffered(), .name_len = name_len };
+}
+
+/// Whether a status line of `text` fits the window between its margins.
+fn statusFits(ed: *const Editor, text: []const u8) bool {
+    const g = ed.statusGeom();
+    return g.swatch + font.width(text, g.cell) + 2 * g.pad + 2 * g.margin <= ed.width;
 }
 
 /// After tiles, links or frames changed: recompute power and find the
@@ -2320,25 +2365,43 @@ const StatusBox = struct {
     name_w: f32,
 };
 
-fn statusBox(ed: *const Editor) StatusBox {
+/// Metrics of the status bar, in device pixels.
+const StatusGeom = struct {
+    cell: f32,
+    margin: f32,
+    pad: f32,
+    th: f32,
+    swatch: f32,
+};
+
+fn statusGeom(ed: *const Editor) StatusGeom {
     const d = ed.camera.dpr;
     const cell = @max(1, @round(2 * d));
-    const margin = @round(12 * d);
     const pad = @round(6 * d);
     const th = font.height(cell);
-    const swatch: f32 = if (ed.my_id != 0) th + pad else 0;
-    const status = ed.status_buf[0..ed.status_len];
-    const h = th + 2 * pad;
-    const name = status[0..@min(ed.status_name_len, status.len)];
     return .{
-        .x = margin,
-        .y = ed.height - margin - h,
-        .w = swatch + font.width(status, cell) + 2 * pad,
-        .h = h,
+        .cell = cell,
+        .margin = @round(12 * d),
         .pad = pad,
         .th = th,
-        .swatch = swatch,
-        .name_w = if (name.len > 0) swatch + font.width(name, cell) + 2 * pad else 0,
+        .swatch = if (ed.my_id != 0) th + pad else 0,
+    };
+}
+
+fn statusBox(ed: *const Editor) StatusBox {
+    const g = ed.statusGeom();
+    const status = ed.status_buf[0..ed.status_len];
+    const h = g.th + 2 * g.pad;
+    const name = status[0..@min(ed.status_name_len, status.len)];
+    return .{
+        .x = g.margin,
+        .y = ed.height - g.margin - h,
+        .w = g.swatch + font.width(status, g.cell) + 2 * g.pad,
+        .h = h,
+        .pad = g.pad,
+        .th = g.th,
+        .swatch = g.swatch,
+        .name_w = if (name.len > 0) g.swatch + font.width(name, g.cell) + 2 * g.pad else 0,
     };
 }
 
@@ -2987,7 +3050,7 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
         const r = playButton(board);
         const w = ed.camera.toWorld(sx, sy);
         if (inRect(w[0], w[1], r[0], r[1], r[2], r[3])) return .play;
-        if (ed.tableRowAt(w)) |k| return .{ .table_row = k };
+        if (ed.tool() == .pointer) if (ed.tableRowAt(w)) |k| return .{ .table_row = k };
     };
     return null;
 }

@@ -15,9 +15,19 @@ pub fn othersLabel(buf: []u8, n: usize) []const u8 {
 
 /// What to call `user`: their name, or "USER n" if they haven't set one.
 pub fn label(buf: []u8, user: u32, name: ?*const Name) []const u8 {
+    return labelShared(buf, user, name, false);
+}
+
+/// Like `label`, but when `shared` (another connected user has the same
+/// name) the name is disambiguated as "NAME-<user id>". `buf` needs room for
+/// a whole name, a dash and a u32 (24 bytes is enough).
+pub fn labelShared(buf: []u8, user: u32, name: ?*const Name, shared: bool) []const u8 {
     if (name) |n| {
         const s = protocol.userNameSlice(n);
-        if (s.len > 0) return s;
+        if (s.len > 0) {
+            if (!shared) return s;
+            return std.fmt.bufPrint(buf, "{s}-{d}", .{ s, user }) catch s;
+        }
     }
     return std.fmt.bufPrint(buf, "USER {d}", .{user}) catch "";
 }
@@ -58,6 +68,18 @@ test "label falls back to user number" {
     try std.testing.expectEqualStrings("USER 3", label(&buf, 3, &n));
     n = protocol.makeUserName("ADA").?;
     try std.testing.expectEqualStrings("ADA", label(&buf, 3, &n));
+}
+
+test "shared names get the user id" {
+    var buf: [24]u8 = undefined;
+    var a = protocol.makeUserName("ADA").?;
+    try std.testing.expectEqualStrings("ADA", labelShared(&buf, 4, &a, false));
+    try std.testing.expectEqualStrings("ADA-4", labelShared(&buf, 4, &a, true));
+    try std.testing.expectEqualStrings("ADA-4294967295", labelShared(&buf, std.math.maxInt(u32), &a, true));
+    // No name: always "USER n", even if flagged shared.
+    const none: Name = @splat(0);
+    try std.testing.expectEqualStrings("USER 4", labelShared(&buf, 4, null, true));
+    try std.testing.expectEqualStrings("USER 4", labelShared(&buf, 4, &none, true));
 }
 
 test "editing a name" {

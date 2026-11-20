@@ -190,6 +190,9 @@ fn replayStep(entries: []const Entry, ctx: anytype) void {
         switch (entries[i]) {
             .tile => |e| {
                 if (!eqlOpt(Tile, ctx.tileOf(e.node), e.after)) continue;
+                // Removing a tile would also drop links someone else
+                // attached to it since: keep the tile then.
+                if (e.before == null and hasForeignLink(entries, ctx, e.node)) continue;
                 ctx.putTile(e.node, e.before);
             },
             .link => |e| {
@@ -206,6 +209,25 @@ fn replayStep(entries: []const Entry, ctx: anytype) void {
             },
         }
     }
+}
+
+/// Whether a link on `n` is present that the step didn't create (so it
+/// isn't going away with the step's own links).
+fn hasForeignLink(entries: []const Entry, ctx: anytype, n: Node) bool {
+    for (Link.aroundNode(n)) |l| {
+        if (!ctx.linkOn(l)) continue;
+        if (!createdBy(entries, l)) return true;
+    }
+    return false;
+}
+
+/// Whether the step turned `l` on (its entry has `before` = false).
+fn createdBy(entries: []const Entry, l: Link) bool {
+    for (entries) |e| switch (e) {
+        .link => |le| if (le.before == false and std.meta.eql(le.link, l)) return true,
+        else => {},
+    };
+    return false;
 }
 
 fn eqlOpt(comptime T: type, a: ?T, b: ?T) bool {
@@ -390,6 +412,37 @@ test "parts someone else changed are skipped" {
     try testing.expect(w.tiles.contains(at(1)));
     try testing.expect(!w.tiles.contains(at(0)));
     try testing.expectEqual(@as(usize, 1), w.links.count());
+}
+
+test "undo keeps a tile another user linked into" {
+    var w: World = .{ .gpa = testing.allocator };
+    defer w.deinit();
+    w.h.begin();
+    w.setTile(at(0), wire);
+    w.h.end(w.gpa);
+    // Another user puts a tile at x = 1 and links it to ours.
+    w.remoteTile(at(1), wire);
+    try w.links.put(testing.allocator, Link.between(at(0), at(1)).?, {});
+    // Nothing is left to revert: our tile stays, and so does the link.
+    try testing.expect(!w.undo());
+    try testing.expect(w.tiles.contains(at(0)));
+    try testing.expect(w.tiles.contains(at(1)));
+    try testing.expectEqual(@as(usize, 1), w.links.count());
+}
+
+test "undo of a stroke removes its own links but keeps a tile with a foreign link" {
+    var w: World = .{ .gpa = testing.allocator };
+    defer w.deinit();
+    stroke(&w, 2); // x = 0, x = 1 and the link between them
+    // Another user adds x = 2 and links it to x = 1.
+    w.remoteTile(at(2), wire);
+    try w.links.put(testing.allocator, Link.between(at(1), at(2)).?, {});
+    try testing.expect(w.undo());
+    try testing.expect(!w.tiles.contains(at(0)));
+    try testing.expect(w.tiles.contains(at(1)));
+    try testing.expect(w.tiles.contains(at(2)));
+    try testing.expectEqual(@as(usize, 1), w.links.count());
+    try testing.expect(w.links.contains(Link.between(at(1), at(2)).?));
 }
 
 test "a step with nothing left to undo is dropped" {
