@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/client/main.zig"),
             .target = wasm_target,
-            .optimize = if (optimize == .debug) .safe else optimize,
+            .optimize = clientOptimize(b, optimize),
             .strip = true,
             .imports = &.{.{ .name = "shared", .module = b.createModule(.{
                 .root_source_file = shared_src,
@@ -64,4 +64,14 @@ pub fn build(b: *std.Build) void {
     // Server tests (persistence, room validation).
     const server_tests = b.addTest(.{ .root_module = server_mod });
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
+}
+
+/// Debug builds keep the wasm client in .debug so local iteration is not an
+/// optimizing pipeline. Anything else ships .fast for frame time. .safe is
+/// only when -Dwasm-safe is set.
+fn clientOptimize(b: *std.Build, optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    const wasm_safe = b.option(bool, "wasm-safe", "Build the wasm client in .safe (safety checks, optimized)") orelse false;
+    if (wasm_safe) return .safe;
+    if (optimize == .debug) return .debug;
+    return .fast;
 }

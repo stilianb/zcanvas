@@ -393,20 +393,23 @@ pub fn check(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circui
     defer gates.deinit(gpa);
     var powered: circuit.Powered = .empty;
     defer powered.deinit(gpa);
+    var scratch: circuit.Scratch = .{};
+    defer scratch.deinit(gpa);
 
     for (0..combos(c)) |combo| {
-        board.got[combo] = try evalForced(gpa, tiles, links, board, combo, &gates, &powered);
+        board.got[combo] = try evalForced(gpa, tiles, links, board, combo, &gates, &powered, &scratch, null);
     }
 }
 
 /// Evaluate one input combination the way `check` does, returning the
 /// output bits. Also leaves the circuit's state for that combination in
 /// `gates` and `powered` (for drawing it). Tile states are changed
-/// temporarily and restored before returning.
-pub fn evalCombo(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered) !u16 {
+/// temporarily and restored before returning. `scratch` is reused across
+/// rows; `slots` is the maintained neighbour index, or null to build one.
+pub fn evalCombo(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered, scratch: *circuit.Scratch, slots: ?*const circuit.SlotMap) !u16 {
     const saved = try forceSources(gpa, tiles);
     defer restore(gpa, tiles, saved);
-    return evalForced(gpa, tiles, links, board, combo, gates, powered);
+    return evalForced(gpa, tiles, links, board, combo, gates, powered, scratch, slots);
 }
 
 /// Whether a toggle or input tile is on while `combo` of `board` is
@@ -418,30 +421,52 @@ pub fn sourceOnDuring(board: *const Board, combo: usize, t: Tile) bool {
     return inputOn(c, combo, pin.index);
 }
 
-/// Switch every power source (toggles, inputs) off. Returns the tile
-/// states to put back with `restore`.
-fn forceSources(gpa: std.mem.Allocator, tiles: *circuit.Tiles) ![]Tile {
-    const saved = try gpa.dupe(Tile, tiles.values());
-    for (tiles.values()) |*t| if (t.kind == .toggle or t.kind == .input) {
+/// A toggle or input whose `on` byte is not already zero.
+const SavedSource = struct {
+    index: u32,
+    on: u8,
+};
+
+/// Switch every power source (toggles, inputs) off. Returns only the bits
+/// that were on, to put back with `restore`.
+fn forceSources(gpa: std.mem.Allocator, tiles: *circuit.Tiles) ![]SavedSource {
+    var n: usize = 0;
+    for (tiles.values()) |t| {
+        if ((t.kind == .toggle or t.kind == .input) and t.on != 0) n += 1;
+    }
+    const saved = try gpa.alloc(SavedSource, n);
+    var i: usize = 0;
+    for (tiles.values(), 0..) |*t, idx| {
+        if (t.kind != .toggle and t.kind != .input) continue;
+        if (t.on != 0) {
+            saved[i] = .{ .index = @intCast(idx), .on = t.on };
+            i += 1;
+        }
         t.on = 0;
-    };
+    }
     return saved;
 }
 
-fn restore(gpa: std.mem.Allocator, tiles: *circuit.Tiles, saved: []Tile) void {
-    @memcpy(tiles.values(), saved);
+fn restore(gpa: std.mem.Allocator, tiles: *circuit.Tiles, saved: []SavedSource) void {
+    const vals = tiles.values();
+    // Eval turned some pins on. Put every source back to off, then the
+    // bits that were on before.
+    for (vals) |*t| {
+        if (t.kind == .toggle or t.kind == .input) t.on = 0;
+    }
+    for (saved) |s| vals[s.index].on = s.on;
     gpa.free(saved);
 }
 
 /// One combination, with every other source already off.
-fn evalForced(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered) !u16 {
+fn evalForced(gpa: std.mem.Allocator, tiles: *circuit.Tiles, links: *const circuit.Links, board: *const Board, combo: usize, gates: *circuit.GateStates, powered: *circuit.Powered, scratch: *circuit.Scratch, slots: ?*const circuit.SlotMap) !u16 {
     const c = board.challenge();
     for (0..c.inputs) |i| {
         tiles.getPtr(.top(board.pinCell(.input, i))).?.on = @intFromBool(inputOn(c, combo, i));
     }
     // Fresh gate states: a combinational answer mustn't depend on history.
     gates.clearRetainingCapacity();
-    try circuit.computePowered(gpa, tiles, links, gates, powered);
+    try circuit.computePoweredReuse(gpa, tiles, links, gates, powered, scratch, slots);
     var bits: u16 = 0;
     for (0..c.outputs) |j| {
         if (powered.contains(.top(board.pinCell(.output, j)))) bits |= @as(u16, 1) << @intCast(j);
@@ -765,12 +790,14 @@ test "evalCombo gives one row's outputs and the powered set to draw it" {
     defer powered.deinit(testing.allocator);
 
     // A = 0: the input wire is dead, the gate outputs 1, Y is lit.
-    try testing.expectEqual(@as(u16, 1), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 0, &gates, &powered));
+    var scratch: circuit.Scratch = .{};
+    defer scratch.deinit(testing.allocator);
+    try testing.expectEqual(@as(u16, 1), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 0, &gates, &powered, &scratch, null));
     try testing.expect(!powered.contains(.top(.{ .x = 2, .y = 6 })));
     try testing.expect(powered.contains(.top(.{ .x = 12, .y = 6 })));
     try testing.expectEqual(true, gates.get(.{ .x = 5, .y = 5 }).?);
     // A = 1: the input wire is live, the gate outputs 0, Y is dark.
-    try testing.expectEqual(@as(u16, 0), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 1, &gates, &powered));
+    try testing.expectEqual(@as(u16, 0), try evalCombo(testing.allocator, &f.tiles, &f.links, b, 1, &gates, &powered, &scratch, null));
     try testing.expect(powered.contains(.top(.{ .x = 2, .y = 6 })));
     try testing.expect(!powered.contains(.top(.{ .x = 12, .y = 6 })));
     try testing.expectEqual(false, gates.get(.{ .x = 5, .y = 5 }).?);

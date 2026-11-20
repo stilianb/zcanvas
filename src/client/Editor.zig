@@ -84,6 +84,10 @@ sent_cursor: ?[2]f32 = null,
 tiles: std.AutoArrayHashMapUnmanaged(grid.Node, protocol.Tile) = .empty,
 /// Local replica of the explicit connections between tiles.
 links: std.AutoArrayHashMapUnmanaged(grid.Link, void) = .empty,
+/// Up to eight neighbours per node, updated with the links.
+slots: circuit.SlotMap = .empty,
+/// Reused by power and by PLAY rows.
+power_scratch: circuit.Scratch = .{},
 /// Nodes carrying power (derived from tiles + links; see circuit.zig).
 powered: circuit.Powered = .empty,
 /// Gate outputs, kept between evaluations so latches hold state.
@@ -163,8 +167,20 @@ status_name_len: usize = 0,
 // ---- GPU state ----
 frame_uniforms: gpu.Frame = undefined,
 batch: gpu.Batch,
-/// Instance data must be rebuilt and re-uploaded.
-batch_dirty: bool = true,
+/// World instances (tiles, frames) rebuild only when those, or power, change.
+world_dirty: bool = true,
+/// Tool overlay, board chrome drawn above the tiles.
+overlay_dirty: bool = true,
+/// Remote cursors.
+cursors_dirty: bool = true,
+/// Status, toolbar, panels.
+chrome_dirty: bool = true,
+/// Grid + world + overlay are in the scene framebuffer.
+scene_valid: bool = false,
+/// Last quantized view the world batch was built for.
+cull: Cull = .{ .x0 = 0, .y0 = 0, .x1 = -1, .y1 = -1, .band = std.math.minInt(i32) },
+/// Last time a cursor position was sent (ms).
+last_cursor_send: f64 = 0,
 /// Something changed that needs a redraw (camera, resize, ...).
 needs_redraw: bool = true,
 /// Keep drawing until this time (ms) for GPU-side animations.
@@ -336,6 +352,7 @@ pub fn setFrame(ed: *Editor, f: frame_mod.Frame, on: bool) void {
     const op: protocol.FrameOp = .{ .frame = f, .on = @intFromBool(on) };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.frame), op));
     ed.power_dirty = true; // boards depend on frames
+    ed.touchWorld();
     ed.rebuild();
 }
 
@@ -490,6 +507,7 @@ pub fn togglePlay(ed: *Editor, instant: bool) void {
     }
     ed.peek = null;
     ed.updateSaveState();
+    ed.touchWorld();
     ed.rebuild();
 }
 
@@ -511,10 +529,12 @@ pub fn peekRow(ed: *Editor, k: usize) void {
     ed.rebuild();
     if (ed.peekedRow() == k) {
         ed.peek = null;
+        ed.touchWorld();
         return;
     }
     _ = ed.rowBits(k);
     ed.peek = .{ .uid = board.uid, .fingerprint = ed.board_fingerprint, .row = k };
+    ed.touchWorld();
 }
 
 /// The clicked row on show (see `peekRow`), if it's still for the active
@@ -536,7 +556,7 @@ fn shownRow(ed: *const Editor) ?usize {
 /// Evaluate row `k` of the active board into `run_powered` / `run_gates`.
 fn rowBits(ed: *Editor, k: usize) u16 {
     const board = ed.activeBoard() orelse return 0;
-    return challenge.evalCombo(ed.gpa, &ed.tiles, &ed.links, board, k, &ed.run_gates, &ed.run_powered) catch 0;
+    return challenge.evalCombo(ed.gpa, &ed.tiles, &ed.links, board, k, &ed.run_gates, &ed.run_powered, &ed.power_scratch, &ed.slots) catch 0;
 }
 
 /// Advance a PLAY run. Rebuilds only when the row on show changes.
@@ -551,10 +571,12 @@ fn updateRun(ed: *Editor) void {
             } else {
                 ed.run.record(ed.rowBits(ed.run.row));
             }
+            ed.touchWorld();
             ed.rebuild();
         },
         .finished => {
             ed.updateSaveState();
+            ed.touchWorld();
             ed.rebuild();
         },
     }
@@ -966,9 +988,14 @@ pub fn redraw(ed: *Editor) void {
     ed.needs_redraw = true;
 }
 
-/// Request rebuilding the sprite batch (overlay/content changed).
+/// Request rebuilding the overlay and chrome. World tiles stay cached.
 pub fn rebuild(ed: *Editor) void {
-    ed.batch_dirty = true;
+    ed.overlay_dirty = true;
+    ed.chrome_dirty = true;
+}
+
+fn touchWorld(ed: *Editor) void {
+    ed.world_dirty = true;
 }
 
 pub fn dpr(ed: *const Editor) f32 {
@@ -1020,6 +1047,7 @@ pub fn setTile(ed: *Editor, node: grid.Node, tile: protocol.Tile) void {
     const op: protocol.TileOp = .{ .node = node, .tile = tile };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.tile), op));
     ed.power_dirty = true;
+    ed.touchWorld();
     ed.rebuild();
 }
 
@@ -1439,21 +1467,29 @@ pub fn setLink(ed: *Editor, a: grid.Node, b: grid.Node, on: bool) void {
     if (on) {
         if (!ed.tiles.contains(a) or !ed.tiles.contains(b)) return;
         if (!ed.acceptsLink(a, sideToward(a.cell, b.cell)) or !ed.acceptsLink(b, sideToward(b.cell, a.cell))) return;
-        ed.links.put(ed.gpa, l, {}) catch return;
+        ed.applyLink(l, true);
     } else {
-        _ = ed.links.swapRemove(l);
+        ed.applyLink(l, false);
     }
     ed.history.recordLink(ed.gpa, l, !on);
     var buf: [1 + @sizeOf(protocol.LinkOp)]u8 = undefined;
     const op: protocol.LinkOp = .{ .link = l, .on = @intFromBool(on) };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.link), op));
     ed.power_dirty = true;
+    ed.touchWorld();
     ed.rebuild();
+}
+
+fn applyLink(ed: *Editor, link: grid.Link, on: bool) void {
+    if (on) {
+        ed.links.put(ed.gpa, link, {}) catch return;
+    } else if (!ed.links.swapRemove(link)) return;
+    circuit.bindSlot(&ed.slots, ed.gpa, link, on);
 }
 
 fn clearNodeLocal(ed: *Editor, node: grid.Node) void {
     _ = ed.tiles.swapRemove(node);
-    for (grid.Link.aroundNode(node)) |l| _ = ed.links.swapRemove(l);
+    for (grid.Link.aroundNode(node)) |l| ed.applyLink(l, false);
 }
 
 /// Track modifier changes; tool previews can depend on them.
@@ -1487,6 +1523,7 @@ pub fn onDisconnected(ed: *Editor) void {
     ed.remote.clearRetainingCapacity();
     ed.users.clearRetainingCapacity();
     ed.following = null;
+    ed.cursors_dirty = true;
     ed.rebuild();
 }
 
@@ -1501,21 +1538,37 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
             ed.tiles.clearRetainingCapacity();
             ed.links.clearRetainingCapacity();
             ed.frames.clearRetainingCapacity();
+            ed.slots.clearRetainingCapacity();
             ed.selected.clear();
             ed.history.clear(ed.gpa); // a new snapshot: old steps don't apply
             const tile_count = protocol.read(u32, payload[4..]) orelse return;
             const tile_bytes = @min(payload.len - 8, @as(usize, tile_count) * @sizeOf(protocol.TileOp));
+            const n_tiles = tile_bytes / @sizeOf(protocol.TileOp);
             var ops = protocol.readSlice(protocol.TileOp, payload[8..][0..tile_bytes]);
-            while (ops.next()) |op| ed.tiles.put(ed.gpa, op.node, op.tile) catch {};
+            if (ed.tiles.ensureTotalCapacity(ed.gpa, n_tiles)) |_| {
+                while (ops.next()) |op| ed.tiles.putAssumeCapacity(op.node, op.tile);
+            } else |_| {
+                while (ops.next()) |op| ed.tiles.put(ed.gpa, op.node, op.tile) catch {};
+            }
             var rest = payload[8 + tile_bytes ..];
             const frame_count = protocol.read(u32, rest) orelse return;
             const frame_bytes = @min(rest.len - 4, @as(usize, frame_count) * @sizeOf(protocol.Frame));
+            const n_frames = frame_bytes / @sizeOf(protocol.Frame);
             var frames = protocol.readSlice(protocol.Frame, rest[4..][0..frame_bytes]);
-            while (frames.next()) |f| ed.frames.put(ed.gpa, f.uid, f) catch {};
+            if (ed.frames.ensureTotalCapacity(ed.gpa, n_frames)) |_| {
+                while (frames.next()) |f| ed.frames.putAssumeCapacity(f.uid, f);
+            } else |_| {
+                while (frames.next()) |f| ed.frames.put(ed.gpa, f.uid, f) catch {};
+            }
             rest = rest[4 + frame_bytes ..];
+            const n_links = rest.len / @sizeOf(protocol.Link);
+            _ = ed.links.ensureTotalCapacity(ed.gpa, n_links) catch {};
+            _ = ed.slots.ensureTotalCapacity(ed.gpa, n_links * 2) catch {};
             var links = protocol.readSlice(protocol.Link, rest);
-            while (links.next()) |l| ed.links.put(ed.gpa, l, {}) catch {};
+            while (links.next()) |l| ed.applyLink(l, true);
             ed.power_dirty = true;
+            ed.touchWorld();
+            ed.rebuild();
             ed.sendName();
         },
         .users => {
@@ -1525,6 +1578,8 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
             if (ed.following) |id| if (!ed.users.contains(id)) {
                 ed.following = null;
             };
+            ed.cursors_dirty = true;
+            ed.chrome_dirty = true;
         },
         .tile => {
             const op = protocol.read(protocol.TileOp, payload) orelse return;
@@ -1534,6 +1589,8 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
                 ed.tiles.put(ed.gpa, op.node, op.tile) catch {};
             }
             ed.power_dirty = true;
+            ed.touchWorld();
+            ed.rebuild();
         },
         .frame => {
             const op = protocol.read(protocol.FrameOp, payload) orelse return;
@@ -1543,20 +1600,22 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
                 _ = ed.frames.swapRemove(op.frame.uid);
             }
             ed.power_dirty = true;
+            ed.touchWorld();
+            ed.rebuild();
         },
         .link => {
             const op = protocol.read(protocol.LinkOp, payload) orelse return;
-            if (op.on != 0) {
-                ed.links.put(ed.gpa, op.link, {}) catch {};
-            } else {
-                _ = ed.links.swapRemove(op.link);
-            }
+            ed.applyLink(op.link, op.on != 0);
             ed.power_dirty = true;
+            ed.touchWorld();
+            ed.rebuild();
         },
         .cursors => {
-            // The frame lists every visible cursor; anyone missing is hidden.
+            // The frame lists every visible cursor, including ours. Ours is
+            // ignored, so an echo of our own position does not touch the batch.
             var seen: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
             defer seen.deinit(ed.gpa);
+            var changed = false;
             var it = protocol.readSlice(protocol.CursorEntry, payload);
             while (it.next()) |c| {
                 if (c.user == ed.my_id) continue;
@@ -1565,6 +1624,7 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
                 const gop = ed.remote.getOrPut(ed.gpa, c.user) catch continue;
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .{ .from = target, .to = target, .t0 = now, .t1 = now };
+                    changed = true;
                 } else if (gop.value_ptr.to[0] != target[0] or gop.value_ptr.to[1] != target[1]) {
                     // Start a new segment from wherever the cursor is drawn now.
                     gop.value_ptr.* = .{
@@ -1574,23 +1634,28 @@ pub fn onMessage(ed: *Editor, data: []const u8, now: f64) void {
                         .t1 = now + protocol.interp_ms,
                     };
                     ed.animate_until = @max(ed.animate_until, now + protocol.interp_ms);
+                    changed = true;
                 }
             }
             var i: usize = ed.remote.count();
             while (i > 0) {
                 i -= 1;
-                if (!seen.contains(ed.remote.keys()[i])) ed.remote.swapRemoveAt(i);
+                if (!seen.contains(ed.remote.keys()[i])) {
+                    ed.remote.swapRemoveAt(i);
+                    changed = true;
+                }
             }
+            if (changed) ed.cursors_dirty = true;
         },
         .user_left => {
             const id = protocol.read(u32, payload) orelse return;
-            _ = ed.remote.swapRemove(id);
+            if (ed.remote.swapRemove(id)) ed.cursors_dirty = true;
             _ = ed.users.swapRemove(id);
             if (ed.following == id) ed.following = null;
+            ed.chrome_dirty = true;
         },
         _ => return,
     }
-    ed.rebuild();
 }
 
 // ============================================================
@@ -1661,6 +1726,7 @@ fn typeUserName(ed: *Editor, k: input.Key) bool {
 fn toggleFollow(ed: *Editor, user: u32) void {
     ed.following = if (ed.following == user) null else user;
     if (ed.following != null) ed.camera.stop();
+    ed.cursors_dirty = true;
     ed.rebuild();
 }
 
@@ -1668,26 +1734,27 @@ fn toggleFollow(ed: *Editor, user: u32) void {
 fn stopFollowing(ed: *Editor) void {
     if (ed.following == null) return;
     ed.following = null;
+    ed.cursors_dirty = true;
     ed.rebuild();
 }
 
 /// Keep the followed cursor centered (it stays put while their pointer is
 /// off the canvas).
-fn updateFollow(ed: *Editor) void {
-    const id = ed.following orelse return;
-    const rc = ed.remote.get(id) orelse return;
+fn updateFollow(ed: *Editor) bool {
+    const id = ed.following orelse return false;
+    const rc = ed.remote.get(id) orelse return false;
     const p = rc.at(ed.now);
     const s = ed.camera.scale();
     const x = p[0] - ed.width / 2 / s;
     const y = p[1] - ed.height / 2 / s;
-    if (x == ed.camera.x and y == ed.camera.y) return;
+    if (x == ed.camera.x and y == ed.camera.y) return false;
     ed.camera.x = x;
     ed.camera.y = y;
     ed.needs_redraw = true;
+    return true;
 }
 
-/// Tell the server where our cursor is, if it changed. Runs once per frame,
-/// so sends are naturally throttled to the display refresh rate.
+/// Tell the server where our cursor is, at most once per presence tick.
 fn flush(ed: *Editor) void {
     if (!ed.connected or ed.my_id == 0) return;
     var buf: [16]u8 = undefined;
@@ -1700,9 +1767,12 @@ fn flush(ed: *Editor) void {
         return;
     }
     // Recomputed every frame so camera motion also moves our cursor in
-    // world space.
+    // world space. The server broadcasts at presence_tick_ms, so sending
+    // faster never becomes smoother motion.
     const w = ed.camera.toWorld(ed.pointer_sx, ed.pointer_sy);
     if (ed.sent_cursor) |s| if (s[0] == w[0] and s[1] == w[1]) return;
+    if (ed.last_cursor_send != 0 and ed.now - ed.last_cursor_send < protocol.presence_tick_ms) return;
+    ed.last_cursor_send = ed.now;
     ed.sent_cursor = w;
     const p: protocol.CursorPayload = .{ .x = w[0], .y = w[1] };
     platform.send(protocol.encode(&buf, @backingInt(protocol.ClientTag.cursor), p));
@@ -2068,15 +2138,26 @@ pub fn resize(ed: *Editor, w: f32, h: f32, device_pixel_ratio: f32) void {
     ed.width = @max(w, 1);
     ed.height = @max(h, 1);
     ed.camera.dpr = @max(device_pixel_ratio, 0.5);
+    ed.touchWorld();
+    ed.scene_valid = false;
     ed.rebuild();
 }
 
 pub const FrameResult = packed struct(u32) {
     /// Draw this frame.
     draw: bool = false,
-    /// The instance buffer changed and must be re-uploaded.
+    /// At least one instance range must be uploaded.
     upload: bool = false,
-    _pad: u30 = 0,
+    /// Camera is still and the scene framebuffer is current: blit it and
+    /// draw cursors and chrome only.
+    cursors_only: bool = false,
+    /// Redraw grid, world, and overlay into the scene framebuffer.
+    cache_scene: bool = false,
+    upload_world: bool = false,
+    upload_overlay: bool = false,
+    upload_cursors: bool = false,
+    upload_chrome: bool = false,
+    _pad: u24 = 0,
 };
 
 /// Called every animation frame.
@@ -2087,21 +2168,29 @@ pub fn frame(ed: *Editor, now: f64) FrameResult {
     if (ed.epoch == 0 or now - ed.epoch > 600_000) {
         // Rebase GPU time every 10 minutes so f32 keeps sub-ms precision.
         ed.epoch = now;
-        ed.rebuild();
+        ed.cursors_dirty = true;
     }
 
-    if (ed.camera.update(dt, bindings.camera.motion)) ed.needs_redraw = true;
-    ed.updateFollow();
+    if (ed.power_dirty) ed.refreshPower();
+
+    const cam_moved = ed.camera.update(dt, bindings.camera.motion);
+    if (cam_moved) ed.needs_redraw = true;
+    if (ed.updateFollow()) ed.needs_redraw = true;
     ed.flush();
     ed.updateHover();
     ed.updateStatus();
     ed.updateRun();
 
+    const next_cull = ed.computeCull();
+    if (!std.meta.eql(next_cull, ed.cull)) {
+        ed.cull = next_cull;
+        ed.world_dirty = true;
+    }
+    if (cam_moved or ed.world_dirty or ed.overlay_dirty) ed.scene_valid = false;
+
     var result: FrameResult = .{};
-    if (ed.batch_dirty) {
-        ed.buildBatch();
-        ed.batch_dirty = false;
-        result.upload = true;
+    if (ed.world_dirty or ed.overlay_dirty or ed.cursors_dirty or ed.chrome_dirty) {
+        ed.buildBatch(&result);
         ed.needs_redraw = true;
     }
     if (ed.animate_until != 0) {
@@ -2114,6 +2203,12 @@ pub fn frame(ed: *Editor, now: f64) FrameResult {
         ed.needs_redraw = false;
         ed.fillUniforms();
         result.draw = true;
+        if (ed.scene_valid and !cam_moved) {
+            result.cursors_only = true;
+        } else {
+            result.cache_scene = true;
+            ed.scene_valid = true;
+        }
     }
     return result;
 }
@@ -2169,7 +2264,7 @@ fn updateStatus(ed: *Editor) void {
     if (std.mem.eql(u8, msg, ed.status_buf[0..ed.status_len])) return;
     @memcpy(ed.status_buf[0..msg.len], msg);
     ed.status_len = msg.len;
-    ed.rebuild();
+    ed.chrome_dirty = true;
 }
 
 const StatusLine = struct {
@@ -2211,7 +2306,7 @@ fn statusFits(ed: *const Editor, text: []const u8) bool {
 fn refreshPower(ed: *Editor) void {
     if (!ed.power_dirty) return;
     ed.power_dirty = false;
-    circuit.computePowered(ed.gpa, &ed.tiles, &ed.links, &ed.gate_states, &ed.powered) catch {};
+    circuit.computePoweredReuse(ed.gpa, &ed.tiles, &ed.links, &ed.gate_states, &ed.powered, &ed.power_scratch, &ed.slots) catch {};
     challenge.findBoards(ed.gpa, &ed.tiles, &ed.frames, &ed.boards) catch {};
     const mine = ed.activeBoard();
     if (mine != null and !mine.?.isCustom()) {
@@ -2226,40 +2321,130 @@ fn refreshPower(ed: *Editor) void {
     ed.updateSaveState();
 }
 
-fn buildBatch(ed: *Editor) void {
-    const b = &ed.batch;
-    b.clear();
+const Cull = struct {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    band: i32,
+};
+
+fn zoomBand(zoom: f32) i32 {
+    const z = std.math.clamp(zoom, Camera.min_zoom, Camera.max_zoom);
+    return @intFromFloat(@floor(@log2(z) * 4.0));
+}
+
+fn quantStep(band: i32) i32 {
+    const shift: u5 = @intCast(@min(@max(0, -@divFloor(band, 4)), 6));
+    return @as(i32, 4) << shift;
+}
+
+fn snapDown(v: i32, step: i32) i32 {
+    if (v >= 0) return @divFloor(v, step) * step;
+    return -@divFloor(-v + step - 1, step) * step;
+}
+
+fn snapUp(v: i32, step: i32) i32 {
+    if (v >= 0) return @divFloor(v + step - 1, step) * step;
+    return -@divFloor(-v, step) * step;
+}
+
+/// Visible cells, snapped outward to a zoom band so a small pan does not
+/// rebuild, then grown by one cell.
+fn computeCull(ed: *const Editor) Cull {
+    const band = zoomBand(ed.camera.zoom);
+    const band_zoom = @exp2(@as(f32, @floatFromInt(band)) / 4.0);
+    const z = @min(ed.camera.zoom, @max(band_zoom, Camera.min_zoom));
+    const s = @max(z * ed.camera.dpr, 0.0001);
+    const x1w = ed.camera.x + ed.width / s;
+    const y1w = ed.camera.y + ed.height / s;
+    const cs = grid.size;
+    const x0: i32 = @intFromFloat(@floor(ed.camera.x / cs));
+    const y0: i32 = @intFromFloat(@floor(ed.camera.y / cs));
+    const x1: i32 = @intFromFloat(@floor(@max(x1w - 0.001, ed.camera.x) / cs));
+    const y1: i32 = @intFromFloat(@floor(@max(y1w - 0.001, ed.camera.y) / cs));
+    const step = quantStep(band);
+    return .{
+        .x0 = snapDown(x0, step) - 1,
+        .y0 = snapDown(y0, step) - 1,
+        .x1 = snapUp(x1, step) + 1,
+        .y1 = snapUp(y1, step) + 1,
+        .band = band,
+    };
+}
+
+fn cullHasCell(ed: *const Editor, c: grid.Cell) bool {
+    return c.x >= ed.cull.x0 and c.x <= ed.cull.x1 and c.y >= ed.cull.y0 and c.y <= ed.cull.y1;
+}
+
+fn cullHits(ed: *const Editor, anchor: grid.Cell, w: i32, h: i32) bool {
+    const x1 = anchor.x + w - 1;
+    const y1 = anchor.y + h - 1;
+    return !(x1 < ed.cull.x0 or anchor.x > ed.cull.x1 or y1 < ed.cull.y0 or anchor.y > ed.cull.y1);
+}
+
+fn buildBatch(ed: *Editor, result: *FrameResult) void {
     const d = ed.camera.dpr;
     const cell = @max(1, @round(2 * d));
+    if (ed.world_dirty) {
+        ed.batch.active = 0;
+        ed.batch.clear();
+        ed.buildWorld(d);
+        ed.world_dirty = false;
+        result.upload_world = true;
+        result.upload = true;
+    }
+    if (ed.overlay_dirty) {
+        ed.batch.active = 1;
+        ed.batch.clear();
+        ed.buildOverlay(d);
+        ed.overlay_dirty = false;
+        result.upload_overlay = true;
+        result.upload = true;
+    }
+    if (ed.cursors_dirty) {
+        ed.batch.active = 2;
+        ed.batch.clear();
+        ed.buildCursors(d, cell);
+        ed.cursors_dirty = false;
+        result.upload_cursors = true;
+        result.upload = true;
+    }
+    if (ed.chrome_dirty) {
+        ed.batch.active = 3;
+        ed.batch.clear();
+        ed.buildChrome(d, cell);
+        ed.chrome_dirty = false;
+        result.upload_chrome = true;
+        result.upload = true;
+    }
+}
 
-    // Tiles (world-sized, under everything else). A tile's shape depends on
-    // its links, which also shape the cell on the other end: rebuilding the
-    // whole list keeps that trivially correct.
-    ed.refreshPower();
+fn buildWorld(ed: *Editor, d: f32) void {
+    const b = &ed.batch;
     const run_view = ed.showingRun();
     const powered = if (run_view) &ed.run_powered else &ed.powered;
     const gate_states = if (run_view) &ed.run_gates else &ed.gate_states;
-    // Frames behind tiles. A board whose pins aren't all on its border still
-    // shows (so it can be fixed or closed).
-    for (ed.frames.values()) |f| switch (f.kind) {
-        .board => drawBoardBackground(b, f.anchor, f.size, theme.surface0, 0.35, d),
-        .module => drawModule(b, f, theme.gate, 1, d),
-        _ => {},
-    };
-    // Under-layer wires first, so top tiles draw over them.
+    for (ed.frames.values()) |f| {
+        if (!ed.cullHits(f.anchor, f.size.x, f.size.y)) continue;
+        switch (f.kind) {
+            .board => drawBoardBackground(b, f.anchor, f.size, theme.surface0, 0.35, d),
+            .module => drawModule(b, f, theme.gate, 1, d),
+            _ => {},
+        }
+    }
     inline for (.{ grid.Layer.under, grid.Layer.top }) |layer| {
         for (ed.tiles.keys(), ed.tiles.values()) |n, live| {
             if (n.layer != layer) continue;
             var tile = live;
-            // During PLAY, pins and toggles show the row on show (locally).
             if (run_view and (tile.kind == .toggle or tile.kind == .input)) {
                 tile.on = @intFromBool(challenge.sourceOnDuring(ed.activeBoard().?, ed.shownRow().?, tile));
             }
             if (tile.kind == .nand) {
-                // One sprite for the whole gate, emitted from its anchor.
                 if (tile.part == 0) {
                     const rot = gate.rotOf(tile);
                     const anchor = gate.anchorOf(n.cell, 0, rot);
+                    if (!ed.cullHits(anchor, gate.size, gate.size)) continue;
                     var bits: u32 = 0;
                     if (powered.contains(.top(gate.pinCell(anchor, .in1, rot)))) bits |= 1;
                     if (powered.contains(.top(gate.pinCell(anchor, .in2, rot)))) bits |= 2;
@@ -2268,26 +2453,26 @@ fn buildBatch(ed: *Editor) void {
                 }
                 continue;
             }
-            const sides = grid.linkedSides(n, ed, struct {
-                fn has(e: *const Editor, l: grid.Link) bool {
-                    return e.links.contains(l);
-                }
-            }.has);
+            if (!ed.cullHasCell(n.cell)) continue;
+            const sides = if (ed.slots.get(n)) |s| s.sides() else 0;
             drawTile(b, grid.origin(n.cell), grid.size, tile, layer, sides, powered.contains(n), 1);
         }
     }
+}
 
+fn buildOverlay(ed: *Editor, d: f32) void {
+    const b = &ed.batch;
     for (ed.boards.items) |*board| ed.drawBoardResults(b, board);
     for (ed.frames.values()) |f| if (f.kind == .board) drawResizeHandle(b, f, d);
-
-    // Tool overlay (placement previews) above wires, below cursors and UI;
-    // while a panel item is dragged, its ghost instead.
     if (ed.ui_drag) |drag| {
         if (drag.dragging) if (ed.hover_cell) |hc| ed.drawItemGhost(b, drag.item, hc);
     } else {
         tools.get(ed.tool()).drawOverlay(ed, b);
     }
+}
 
+fn buildCursors(ed: *Editor, d: f32, cell: f32) void {
+    const b = &ed.batch;
     for (ed.remote.keys(), ed.remote.values()) |user, rc| {
         const anchor: gpu.Anchor = .{ .world = .{
             .from = rc.from,
@@ -2303,12 +2488,14 @@ fn buildBatch(ed: *Editor) void {
         const r = ed.cursorLabelRect(label);
         b.rect(anchor, .{ r[0], r[1] }, .{ r[2], r[3] }, @round(3 * d), color);
         if (ed.following == user) {
-            // Followed: an underline in the label.
             b.rect(anchor, .{ r[0] + r[4], r[1] + r[3] - @max(1, @round(d)) - @round(d) }, .{ r[2] - 2 * r[4], @max(1, @round(d)) }, 0, theme.crust);
         }
         b.text(anchor, .{ r[0] + r[4], r[1] + r[4] }, cell, label, theme.crust);
     }
+}
 
+fn buildChrome(ed: *Editor, d: f32, cell: f32) void {
+    const b = &ed.batch;
     // Status bar (screen space, bottom-left).
     const status = ed.status_buf[0..ed.status_len];
     const sb = ed.statusBox();

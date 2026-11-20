@@ -41,6 +41,9 @@ const max_file_size = @sizeOf(Header) + Room.max_tiles * @sizeOf(protocol.TileOp
 
 /// How long after a change the state is written out.
 pub const save_interval: Io.Duration = .fromSeconds(2);
+/// fsync is slower than the rename. A crash can drop writes since the last
+/// sync; the rename still never leaves a torn file.
+pub const sync_interval: Io.Duration = .fromSeconds(30);
 const poll_interval: Io.Duration = .fromMilliseconds(100);
 
 pub const Snapshot = struct {
@@ -104,10 +107,14 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) DecodeError!Snapshot {
     return .{ .tiles = tiles, .links = links, .frames = frames };
 }
 
-/// Write `snap` to `path` atomically (temp file, fsync, rename).
+/// Write `snap` to `path` atomically (temp file, optional fsync, rename).
 pub fn save(io: Io, gpa: std.mem.Allocator, path: []const u8, snap: Snapshot) !void {
     const bytes = try encode(gpa, snap);
     defer gpa.free(bytes);
+    try saveBytes(io, gpa, path, bytes, true);
+}
+
+pub fn saveBytes(io: Io, gpa: std.mem.Allocator, path: []const u8, bytes: []const u8, sync_file: bool) !void {
     const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
     defer gpa.free(tmp);
     const cwd = Io.Dir.cwd();
@@ -115,9 +122,52 @@ pub fn save(io: Io, gpa: std.mem.Allocator, path: []const u8, snap: Snapshot) !v
         const file = try cwd.createFile(io, tmp, .{});
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);
-        try file.sync(io);
+        if (sync_file) try file.sync(io);
     }
     try cwd.rename(tmp, cwd, path, io);
+}
+
+/// fsync an already-renamed snapshot. Missing files are ignored.
+pub fn syncFile(io: Io, path: []const u8) void {
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch return;
+    defer file.close(io);
+    file.sync(io) catch {};
+}
+
+/// Encode the room straight into `buf` (one buffer, no second copy of the
+/// maps). Clears `dirty`. Caller does not hold `mutex`.
+pub fn encodeRoom(room: *Room, buf: *std.ArrayList(u8)) !void {
+    try room.mutex.lock(room.io);
+    defer room.mutex.unlock(room.io);
+
+    const tile_n = room.tiles.count();
+    const link_n = room.links.count();
+    const frame_n = room.frames.count();
+    const total = @sizeOf(Header) + tile_n * @sizeOf(protocol.TileOp) + link_n * @sizeOf(protocol.Link) + frame_n * @sizeOf(protocol.Frame);
+    try buf.resize(room.gpa, total);
+    var i: usize = @sizeOf(Header);
+    for (room.tiles.keys(), room.tiles.values()) |node, tile| {
+        const op: protocol.TileOp = .{ .node = node, .tile = tile };
+        @memcpy(buf.items[i..][0..@sizeOf(protocol.TileOp)], std.mem.asBytes(&op));
+        i += @sizeOf(protocol.TileOp);
+    }
+    const link_bytes = std.mem.sliceAsBytes(room.links.keys());
+    @memcpy(buf.items[i..][0..link_bytes.len], link_bytes);
+    i += link_bytes.len;
+    const frame_bytes = std.mem.sliceAsBytes(room.frames.values());
+    @memcpy(buf.items[i..][0..frame_bytes.len], frame_bytes);
+
+    const body = buf.items[@sizeOf(Header)..];
+    const header: Header = .{
+        .magic = magic.*,
+        .version = version,
+        .crc = std.hash.Crc32.hash(body),
+        .tile_count = @intCast(tile_n),
+        .link_count = @intCast(link_n),
+        .frame_count = @intCast(frame_n),
+    };
+    @memcpy(buf.items[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    room.dirty = false;
 }
 
 /// Load `path` into the (empty) room. A missing file starts empty; an
@@ -174,37 +224,53 @@ pub fn installSignalHandlers() void {
 }
 
 /// Saver task: writes the room `save_interval` after it becomes dirty, and
-/// once more on SIGINT/SIGTERM before exiting the process.
+/// once more on SIGINT/SIGTERM before exiting the process. The file is
+/// renamed on every save; it is fsynced on shutdown and on `sync_interval`.
 pub fn run(room: *Room, path: []const u8) Io.Cancelable!void {
     const io = room.io;
     const polls_per_save = @divTrunc(save_interval.toNanoseconds(), poll_interval.toNanoseconds());
+    const polls_per_sync = @divTrunc(sync_interval.toNanoseconds(), poll_interval.toNanoseconds());
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(room.gpa);
     var dirty_polls: i96 = 0;
+    var polls_since_sync: i96 = polls_per_sync;
+    var pending_sync = false;
     while (true) {
         try io.sleep(poll_interval, .awake);
+        polls_since_sync += 1;
         if (shutdown_requested.load(.acquire)) {
-            if (room.isDirty()) saveRoom(room, path);
+            if (room.isDirty()) saveRoom(room, path, &buf, true) else if (pending_sync) syncFile(io, path);
             log.info("shutting down", .{});
             std.process.exit(0);
         }
         if (!room.isDirty()) {
             dirty_polls = 0;
+            if (pending_sync and polls_since_sync >= polls_per_sync) {
+                syncFile(io, path);
+                pending_sync = false;
+                polls_since_sync = 0;
+            }
             continue;
         }
         dirty_polls += 1;
         if (dirty_polls < polls_per_save) continue;
         dirty_polls = 0;
-        saveRoom(room, path);
+        const do_sync = polls_since_sync >= polls_per_sync;
+        saveRoom(room, path, &buf, do_sync);
+        if (do_sync) {
+            pending_sync = false;
+            polls_since_sync = 0;
+        } else pending_sync = true;
     }
 }
 
-fn saveRoom(room: *Room, path: []const u8) void {
-    const snap = room.snapshot(room.gpa) catch |err| return log.err("cannot snapshot room: {t}", .{err});
-    defer snap.deinit(room.gpa);
-    save(room.io, room.gpa, path, snap) catch |err| {
+fn saveRoom(room: *Room, path: []const u8, buf: *std.ArrayList(u8), sync_file: bool) void {
+    encodeRoom(room, buf) catch |err| return log.err("cannot snapshot room: {t}", .{err});
+    saveBytes(room.io, room.gpa, path, buf.items, sync_file) catch |err| {
         room.markDirty(); // retry on the next interval
         return log.err("cannot save {s}: {t}", .{ path, err });
     };
-    log.debug("saved {s}: {d} tiles, {d} links, {d} frames", .{ path, snap.tiles.len, snap.links.len, snap.frames.len });
+    log.debug("saved {s}", .{path});
 }
 
 // ---- tests ----

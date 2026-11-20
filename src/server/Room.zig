@@ -59,9 +59,18 @@ pub const Message = struct {
     bytes: []u8,
 
     pub fn create(gpa: std.mem.Allocator, bytes: []const u8) !*Message {
-        const m = try gpa.create(Message);
-        errdefer gpa.destroy(m);
-        m.* = .{ .refs = .init(1), .bytes = try gpa.dupe(u8, bytes) };
+        const owned = try gpa.dupe(u8, bytes);
+        errdefer gpa.free(owned);
+        return createOwned(gpa, owned);
+    }
+
+    /// `bytes` is adopted and freed with the message.
+    pub fn createOwned(gpa: std.mem.Allocator, bytes: []u8) !*Message {
+        const m = gpa.create(Message) catch |err| {
+            gpa.free(bytes);
+            return err;
+        };
+        m.* = .{ .refs = .init(1), .bytes = bytes };
         return m;
     }
 
@@ -117,7 +126,8 @@ pub fn join(room: *Room, client: *Client) !void {
     bytes.appendSliceAssumeCapacity(std.mem.asBytes(&frame_count));
     bytes.appendSliceAssumeCapacity(std.mem.sliceAsBytes(room.frames.values()));
     bytes.appendSliceAssumeCapacity(std.mem.sliceAsBytes(links));
-    const msg = try Message.create(room.gpa, bytes.items);
+    const msg = try Message.createOwned(room.gpa, try bytes.toOwnedSlice(room.gpa));
+    bytes = .empty;
     // The queue is empty at this point, so this never blocks.
     _ = client.outbox.put(room.io, &.{msg}, 1) catch {
         msg.release(room.gpa);

@@ -1,12 +1,11 @@
 //! Everything the GPU sees: shader sources, the per-frame uniform block, the
 //! instance layout, and a batch builder.
 //!
-//! Rendering is two draw calls per frame:
-//!   1. A full-screen triangle whose fragment shader draws the background,
-//!      the anti-aliased dot grid (with crossfading levels), and the origin.
-//!   2. One instanced draw of quads ("sprites"): cursor arrows, rounded
-//!      rects, and glyphs. Shapes are evaluated per pixel in the fragment
-//!      shader (SDFs / bitmasks), so there are no textures.
+//! Rendering is a full-screen grid triangle plus instanced quads ("sprites"):
+//! cursor arrows, rounded rects, glyphs, and tight wire and gate quads.
+//! Shapes are evaluated per pixel in the fragment shader (SDFs / bitmasks),
+//! so there are no textures. The batch is four ranges (world, overlay,
+//! cursors, chrome) so a cursor update does not rewrite the world.
 //!
 //! World-anchored sprites carry two positions and two timestamps; the vertex
 //! shader interpolates between them using the frame time. Remote cursors
@@ -65,9 +64,28 @@ pub const Kind = enum(u8) {
     /// NAND gate symbol filling the quad (inputs west, output east, then
     /// turned clockwise by the rotation in bits 3-4; see `gateRotation`).
     /// `param` bits: 0 = in1 powered, 1 = in2 powered, 2 = output on.
-    /// `color` = outline color.
+    /// `color` = outline color. Bit 5 (`gate_body`): the quad is the body
+    /// only; pin stubs are separate `stroke` instances.
     gate = 5,
+    /// One wire arm, a junction dot, or a gate pin stub. The vertex shader
+    /// builds a tight world quad from the cell (or the gate) and `param`:
+    /// bits 0-1 direction (N E S W), bit 2 linked to the edge (else a stub),
+    /// bit 4 a junction or lone dot, bit 8 powered, bit 9 under-layer,
+    /// bit 10 a gate pin (bits 0-1 = pin, bits 3-4 = rotation),
+    /// bit 11 color from `u_wire` instead of the instance color.
+    stroke = 6,
 };
+
+/// `Kind.gate` param: rasterize the body, not the whole 3×3 square.
+pub const gate_body: u32 = 1 << 5;
+/// `Kind.stroke` param: this instance is a gate pin stub.
+pub const stroke_pin: u32 = 1 << 10;
+/// `Kind.stroke` param: fragment color is the wire uniform.
+pub const stroke_uniform: u32 = 1 << 11;
+/// `Kind.stroke` param: a junction or lone dot, not an arm.
+pub const stroke_dot: u32 = 1 << 4;
+/// `Kind.stroke` param: the arm reaches the cell edge.
+pub const stroke_linked: u32 = 1 << 2;
 
 pub const Space = enum(u8) {
     /// Anchor interpolated from p0 -> p1 in world space over t[0] -> t[1].
@@ -165,10 +183,16 @@ pub fn cursorPad(dpr: f32) f32 {
 
 pub const Batch = struct {
     gpa: std.mem.Allocator,
-    items: std.ArrayList(Instance) = .empty,
+    /// 0 world, 1 overlay, 2 cursors, 3 chrome.
+    ranges: [4]std.ArrayList(Instance) = .{ .empty, .empty, .empty, .empty },
+    active: u2 = 0,
 
     pub fn clear(b: *Batch) void {
-        b.items.clearRetainingCapacity();
+        b.ranges[b.active].clearRetainingCapacity();
+    }
+
+    fn push(b: *Batch, i: Instance) void {
+        b.ranges[b.active].append(b.gpa, i) catch {};
     }
 
     fn base(anchor: Anchor) Instance {
@@ -199,7 +223,7 @@ pub const Batch = struct {
         i.offset = .{ -pad, -pad };
         i.size = .{ 12 * dpr + 2 * pad, 17 * dpr + 2 * pad };
         i.color = rgba8(argb);
-        b.items.append(b.gpa, i) catch {};
+        b.push(i);
     }
 
     pub fn rect(b: *Batch, anchor: Anchor, offset: [2]f32, size: [2]f32, radius: f32, argb: u32) void {
@@ -209,27 +233,48 @@ pub const Batch = struct {
         i.size = .{ @round(size[0]), @round(size[1]) };
         i.param = @intFromFloat(@max(0, @round(radius)));
         i.color = rgba8(argb);
-        b.items.append(b.gpa, i) catch {};
+        b.push(i);
     }
 
-    /// A wire occupying the world rect at `pos` with side `side`.
-    pub fn wire(b: *Batch, pos: [2]f32, side: f32, param: u32, argb: u32) void {
-        b.items.append(b.gpa, .{
+    fn strokeAt(b: *Batch, pos: [2]f32, side: f32, param: u32, color: [4]u8) void {
+        b.push(.{
             .p0 = pos,
             .p1 = pos,
             .t = .{ 0, 0 },
             .offset = .{ 0, 0 },
             .size = .{ side, side },
-            .color = rgba8(argb),
-            .kind = .wire,
+            .color = color,
+            .kind = .stroke,
             .space = .world_rect,
             .param = param,
-        }) catch {};
+        });
+    }
+
+    /// A wire in the world cell at `pos`. One tight quad per arm, plus a
+    /// junction dot when the old shader drew one.
+    pub fn wire(b: *Batch, pos: [2]f32, side: f32, param: u32, argb: u32) void {
+        const linked: u4 = @truncate(param);
+        const stubs: u4 = @truncate(param >> 4);
+        const flags = param & (wire_powered | wire_under);
+        const color = rgba8(argb);
+        var arms: u32 = 0;
+        inline for (0..4) |dir| {
+            const bit: u4 = @as(u4, 1) << @intCast(dir);
+            const is_linked = linked & bit != 0;
+            const is_stub = stubs & bit != 0;
+            if (is_linked or is_stub) {
+                b.strokeAt(pos, side, @as(u32, @intCast(dir)) | (if (is_linked) stroke_linked else 0) | flags, color);
+                if (is_linked) arms += 1;
+            }
+        }
+        const under = flags & wire_under != 0;
+        const lone = param & 0xff == 0;
+        if (!under and (arms >= 3 or lone)) b.strokeAt(pos, side, flags | stroke_dot, color);
     }
 
     /// A toggle switch body occupying the world rect at `pos`.
     pub fn toggle(b: *Batch, pos: [2]f32, side: f32, on: bool, argb: u32) void {
-        b.items.append(b.gpa, .{
+        b.push(.{
             .p0 = pos,
             .p1 = pos,
             .t = .{ 0, 0 },
@@ -239,12 +284,19 @@ pub const Batch = struct {
             .kind = .toggle,
             .space = .world_rect,
             .param = @intFromBool(on),
-        }) catch {};
+        });
     }
 
-    /// A NAND gate occupying the world rect at `pos` with side `side`.
+    /// A NAND gate in the world square at `pos`. The body quad is the
+    /// silhouette; each pin stub is its own stroke so the empty cells are
+    /// not shaded.
     pub fn gate(b: *Batch, pos: [2]f32, side: f32, bits: u32, argb: u32) void {
-        b.items.append(b.gpa, .{
+        const rot = (bits >> 3) & 3;
+        inline for (0..3) |pin| {
+            const on = bits & (@as(u32, 1) << @intCast(pin)) != 0;
+            b.strokeAt(pos, side, @as(u32, @intCast(pin)) | (rot << 3) | (if (on) wire_powered else 0) | stroke_pin | stroke_uniform, .{ 255, 255, 255, 255 });
+        }
+        b.push(.{
             .p0 = pos,
             .p1 = pos,
             .t = .{ 0, 0 },
@@ -253,8 +305,8 @@ pub const Batch = struct {
             .color = rgba8(argb),
             .kind = .gate,
             .space = .world_rect,
-            .param = bits,
-        }) catch {};
+            .param = bits | gate_body,
+        });
     }
 
     /// A NAND gate drawn in screen space (toolbar icons).
@@ -265,7 +317,7 @@ pub const Batch = struct {
         i.size = .{ @round(side), @round(side) };
         i.param = bits;
         i.color = rgba8(argb);
-        b.items.append(b.gpa, i) catch {};
+        b.push(i);
     }
 
     /// A toggle drawn in screen space (toolbar icons).
@@ -276,7 +328,7 @@ pub const Batch = struct {
         i.size = .{ @round(side), @round(side) };
         i.param = @intFromBool(on);
         i.color = rgba8(argb);
-        b.items.append(b.gpa, i) catch {};
+        b.push(i);
     }
 
     /// A wire drawn in screen space (toolbar icons).
@@ -287,13 +339,13 @@ pub const Batch = struct {
         i.size = .{ @round(side), @round(side) };
         i.param = param;
         i.color = rgba8(argb);
-        b.items.append(b.gpa, i) catch {};
+        b.push(i);
     }
 
     /// A rounded rect covering the world rect [pos, pos + size] (scales with
     /// zoom). `radius` is in device pixels.
     pub fn rectWorld(b: *Batch, pos: [2]f32, size: [2]f32, radius: f32, argb: u32) void {
-        b.items.append(b.gpa, .{
+        b.push(.{
             .p0 = pos,
             .p1 = pos,
             .t = .{ 0, 0 },
@@ -303,7 +355,7 @@ pub const Batch = struct {
             .kind = .rect,
             .space = .world_rect,
             .param = @intFromFloat(@max(0, @round(radius))),
-        }) catch {};
+        });
     }
 
     /// Text in world space, scaling with zoom. `cell` = world units per font
@@ -312,7 +364,7 @@ pub const Batch = struct {
         var x = pos[0];
         for (str) |ch| {
             const g = font.glyph(ch);
-            if (g != 0) b.items.append(b.gpa, .{
+            if (g != 0) b.push(.{
                 .p0 = .{ x, pos[1] },
                 .p1 = .{ x, pos[1] },
                 .t = .{ 0, 0 },
@@ -322,7 +374,7 @@ pub const Batch = struct {
                 .kind = .glyph,
                 .space = .world_rect,
                 .param = g,
-            }) catch {};
+            });
             x += font.advance * cell;
         }
     }
@@ -339,7 +391,7 @@ pub const Batch = struct {
                 i.size = .{ font.cols * cell, font.rows * cell };
                 i.param = g;
                 i.color = rgba8(argb);
-                b.items.append(b.gpa, i) catch {};
+                b.push(i);
             }
             x += font.advance * cell;
         }
@@ -401,7 +453,13 @@ pub const grid_fs =
     \\  float fine = base * pow(5.0, level);
     \\  float fine_alpha = smoothstep(min_px, 2.0 * min_px, fine * scale);
     \\  float r = 0.75 * dpr;
-    \\  float a = max(dots(world, fine * 5.0, scale, r), dots(world, fine, scale, r) * fine_alpha);
+    \\  // Both grids only while a level is crossfading. At the ends one
+    \\  // length() is enough: fine_alpha 0 is the coarse grid, and once the
+    \\  // fine grid is fully in its dots cover the coarse ones.
+    \\  float a;
+    \\  if (fine_alpha <= 0.0) a = dots(world, fine * 5.0, scale, r);
+    \\  else if (fine_alpha >= 1.0) a = dots(world, fine, scale, r);
+    \\  else a = max(dots(world, fine * 5.0, scale, r), dots(world, fine, scale, r) * fine_alpha);
     \\  vec3 col = mix(u_bg.rgb, u_dot.rgb, a);
     \\
     \\  // Origin crosshair.
@@ -437,9 +495,144 @@ pub const sprite_vs =
     \\out vec4 v_color;
     \\flat out uint v_kind;
     \\flat out uint v_param;
+    \\flat out float v_rad;
+    \\out vec2 v_sa;
+    \\out vec2 v_sb;
+    \\
+    \\vec2 gateLocal(vec2 u, uint rot) {
+    \\  if (rot == 1u) return vec2(1.0 - u.y, u.x);
+    \\  if (rot == 2u) return vec2(1.0 - u.x, 1.0 - u.y);
+    \\  if (rot == 3u) return vec2(u.y, 1.0 - u.x);
+    \\  return u;
+    \\}
     \\
     \\void main() {
     \\  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    \\  v_sa = vec2(0.0);
+    \\  v_sb = vec2(0.0);
+    \\  v_rad = 0.0;
+    \\  if (a_space == 2u && a_kind == 6u) {
+    \\    float scale = u_params.x;
+    \\    float dpr = u_params.z;
+    \\    bool pin = (a_param & 1024u) != 0u;
+    \\    float cell = pin ? a_size.x / 3.0 : a_size.x;
+    \\    float wpx = max(cell * scale * 0.16, 1.5 * dpr);
+    \\    bool dot = !pin && (a_param & 16u) != 0u;
+    \\    float rad = dot ? 1.1 * wpx : 0.5 * wpx;
+    \\    float pad = (rad + 0.5) / scale;
+    \\    vec2 lo;
+    \\    vec2 hi;
+    \\    vec2 s0;
+    \\    vec2 s1;
+    \\    if (dot) {
+    \\      vec2 c = a_p0 + vec2(cell * 0.5);
+    \\      lo = c - vec2(pad);
+    \\      hi = c + vec2(pad);
+    \\      s0 = c;
+    \\      s1 = c;
+    \\    } else if (pin) {
+    \\      float S = a_size.x * scale;
+    \\      float pxu = 1.0 / max(S, 1e-3);
+    \\      float outline_w = max(0.022, 1.2 * dpr * pxu);
+    \\      float margin = 0.5 * outline_w + 0.5 * pxu;
+    \\      float b0 = 0.10 - margin;
+    \\      float b1 = 0.925 + margin;
+    \\      uint pin_id = a_param & 3u;
+    \\      uint rot = (a_param >> 3u) & 3u;
+    \\      vec2 u0;
+    \\      vec2 u1;
+    \\      if (pin_id == 0u) { u0 = vec2(0.0, 1.0 / 6.0); u1 = vec2(0.2, 1.0 / 6.0); }
+    \\      else if (pin_id == 1u) { u0 = vec2(0.0, 5.0 / 6.0); u1 = vec2(0.2, 5.0 / 6.0); }
+    \\      else { u0 = vec2(1.0, 0.5); u1 = vec2(0.92, 0.5); }
+    \\      float edge = pin_id == 2u ? b1 : b0;
+    \\      vec2 inner = u1;
+    \\      if (pin_id == 2u) inner.x = max(edge, u1.x);
+    \\      else inner.x = min(edge, u1.x);
+    \\      float span = pin_id == 2u ? u0.x - inner.x : inner.x - u0.x;
+    \\      if (span <= 0.0) {
+    \\        gl_Position = vec4(0.0);
+    \\        v_local = vec2(0.0);
+    \\        v_size = vec2(0.0);
+    \\        v_color = a_color;
+    \\        v_kind = a_kind;
+    \\        v_param = a_param;
+    \\        return;
+    \\      }
+    \\      vec2 w_outer = a_p0 + gateLocal(u0, rot) * a_size.x;
+    \\      vec2 w_inner = a_p0 + gateLocal(inner, rot) * a_size.x;
+    \\      vec2 d = w_outer - w_inner;
+    \\      vec2 t = d / max(length(d), 1e-6);
+    \\      vec2 n = vec2(-t.y, t.x);
+    \\      vec2 cap = w_outer + t * pad;
+    \\      lo = min(w_inner, cap) - abs(n) * pad;
+    \\      hi = max(w_inner, cap) + abs(n) * pad;
+    \\      s0 = w_outer;
+    \\      s1 = w_inner - t * pad;
+    \\    } else {
+    \\      bool under = (a_param & 512u) != 0u;
+    \\      float half = cell * 0.5;
+    \\      float gap = under ? min(1.6 * wpx, 0.5 * half * scale) / scale : 0.0;
+    \\      bool linked = (a_param & 4u) != 0u;
+    \\      float reach = linked ? half : half * (under ? 0.85 : 0.55);
+    \\      vec2 dir = vec2(0.0);
+    \\      uint di = a_param & 3u;
+    \\      if (di == 0u) dir = vec2(0.0, -1.0);
+    \\      else if (di == 1u) dir = vec2(1.0, 0.0);
+    \\      else if (di == 2u) dir = vec2(0.0, 1.0);
+    \\      else dir = vec2(-1.0, 0.0);
+    \\      vec2 c = a_p0 + vec2(half);
+    \\      vec2 start = c + dir * gap;
+    \\      vec2 endp = c + dir * reach;
+    \\      vec2 n = vec2(-dir.y, dir.x);
+    \\      vec2 cap0 = start - dir * pad;
+    \\      vec2 cap1 = endp + dir * pad;
+    \\      lo = min(cap0, cap1) - abs(n) * pad;
+    \\      hi = max(cap0, cap1) + abs(n) * pad;
+    \\      s0 = start;
+    \\      s1 = endp;
+    \\    }
+    \\    vec2 world = lo + corner * (hi - lo);
+    \\    vec2 px = (world - u_view.zw) * scale;
+    \\    gl_Position = vec4(px.x / u_view.x * 2.0 - 1.0, 1.0 - px.y / u_view.y * 2.0, 0.0, 1.0);
+    \\    vec2 qsize = (hi - lo) * scale;
+    \\    v_local = corner * qsize;
+    \\    v_size = qsize;
+    \\    v_sa = (s0 - lo) * scale;
+    \\    v_sb = (s1 - lo) * scale;
+    \\    v_rad = rad;
+    \\    v_color = a_color;
+    \\    v_kind = a_kind;
+    \\    v_param = a_param;
+    \\    return;
+    \\  }
+    \\  if (a_space == 2u && a_kind == 5u && (a_param & 32u) != 0u) {
+    \\    float side = a_size.x;
+    \\    float scale = u_params.x;
+    \\    float dpr = u_params.z;
+    \\    float S = side * scale;
+    \\    float pxu = 1.0 / max(S, 1e-3);
+    \\    float outline_w = max(0.022, 1.2 * dpr * pxu);
+    \\    float margin = 0.5 * outline_w + 0.5 * pxu;
+    \\    vec2 bmin = vec2(0.10, 0.14) - margin;
+    \\    vec2 bmax = vec2(0.925, 0.86) + margin;
+    \\    uint rot = (a_param >> 3u) & 3u;
+    \\    vec2 c0 = gateLocal(bmin, rot);
+    \\    vec2 c1 = gateLocal(vec2(bmax.x, bmin.y), rot);
+    \\    vec2 c2 = gateLocal(bmax, rot);
+    \\    vec2 c3 = gateLocal(vec2(bmin.x, bmax.y), rot);
+    \\    vec2 mn = min(min(c0, c1), min(c2, c3));
+    \\    vec2 mx = max(max(c0, c1), max(c2, c3));
+    \\    vec2 lc = mix(mn, mx, corner);
+    \\    vec2 world = a_p0 + lc * side;
+    \\    vec2 pxpos = (world - u_view.zw) * scale;
+    \\    gl_Position = vec4(pxpos.x / u_view.x * 2.0 - 1.0, 1.0 - pxpos.y / u_view.y * 2.0, 0.0, 1.0);
+    \\    v_local = lc * side * scale;
+    \\    v_size = vec2(side * scale);
+    \\    v_color = a_color;
+    \\    v_kind = a_kind;
+    \\    v_param = a_param;
+    \\    return;
+    \\  }
     \\  if (a_space == 2u) {
     \\    // World-sized quad. Corners are computed from world coordinates so
     \\    // neighbouring cells share bit-identical edges (no seams).
@@ -483,6 +676,9 @@ pub const sprite_fs =
     \\in vec4 v_color;
     \\flat in uint v_kind;
     \\flat in uint v_param;
+    \\flat in float v_rad;
+    \\in vec2 v_sa;
+    \\in vec2 v_sb;
     \\out vec4 o_color; // premultiplied alpha
     \\
 ++ "const float unpowered_opacity = " ++ unpowered_opacity ++ ";\n" ++
@@ -513,7 +709,9 @@ pub const sprite_fs =
     \\
     \\float sdSegment(vec2 p, vec2 a, vec2 b) {
     \\  vec2 pa = p - a, ba = b - a;
-    \\  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+    \\  float h = dot(ba, ba);
+    \\  if (h <= 1e-6) return length(pa);
+    \\  return length(pa - ba * clamp(dot(pa, ba) / h, 0.0, 1.0));
     \\}
     \\
     \\void main() {
@@ -561,6 +759,13 @@ pub const sprite_fs =
     \\    // Powered: fully opaque. Unpowered: same color, lower opacity.
     \\    float opacity = (v_param & 256u) != 0u ? 1.0 : unpowered_opacity;
     \\    o_color = vec4(v_color.rgb, 1.0) * v_color.a * opacity * a;
+    \\  } else if (v_kind == 6u) {
+    \\    float d = sdSegment(v_local, v_sa, v_sb);
+    \\    float cov = clamp(0.5 - (d - v_rad), 0.0, 1.0);
+    \\    if (cov == 0.0) discard;
+    \\    vec3 rgb = (v_param & 2048u) != 0u ? u_wire.rgb : v_color.rgb;
+    \\    float opacity = (v_param & 256u) != 0u ? 1.0 : unpowered_opacity;
+    \\    o_color = vec4(rgb, 1.0) * v_color.a * opacity * cov;
     \\  } else if (v_kind == 4u) {
     \\    // Toggle: pill-shaped body in v_color, knob left (off) / right (on).
     \\    vec2 c = v_size * 0.5;

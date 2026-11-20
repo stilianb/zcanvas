@@ -41,6 +41,87 @@ pub const GateStates = std.AutoArrayHashMapUnmanaged(Cell, bool);
 
 pub const max_steps = 1000;
 
+/// Up to 8 neighbours of a node: 4 sides × 2 layers. Bit `side * 2 + layer`
+/// of `mask` is set when `nodes[i]` is linked. Filled when links change.
+pub const Slots = struct {
+    mask: u8 = 0,
+    nodes: [8]Node = undefined,
+
+    /// Sides that have a link on either layer (N=1, E=2, S=4, W=8).
+    pub fn sides(s: Slots) u4 {
+        var m: u4 = 0;
+        inline for (0..4) |side| {
+            const bits: u8 = @as(u8, 0b11) << @intCast(side * 2);
+            if (s.mask & bits != 0) m |= @as(u4, 1) << @intCast(side);
+        }
+        return m;
+    }
+};
+
+pub const SlotMap = std.AutoArrayHashMapUnmanaged(Node, Slots);
+
+/// Anchor list and flood queue reused across evaluations, including PLAY rows.
+pub const Scratch = struct {
+    anchors: std.ArrayList(Cell) = .empty,
+    queue: std.ArrayList(Node) = .empty,
+    /// Built from links when the caller has no maintained slot map.
+    slots: SlotMap = .empty,
+
+    pub fn deinit(s: *Scratch, gpa: std.mem.Allocator) void {
+        s.anchors.deinit(gpa);
+        s.queue.deinit(gpa);
+        s.slots.deinit(gpa);
+    }
+};
+
+fn slotIndex(from: Node, to: Node) ?u3 {
+    const dx = to.cell.x - from.cell.x;
+    const dy = to.cell.y - from.cell.y;
+    const side: u2 = if (dx == 0 and dy == -1)
+        0
+    else if (dx == 1 and dy == 0)
+        1
+    else if (dx == 0 and dy == 1)
+        2
+    else if (dx == -1 and dy == 0)
+        3
+    else
+        return null;
+    return @as(u3, side) * 2 + @as(u3, @intCast(@intFromEnum(to.layer)));
+}
+
+fn bindOne(map: *SlotMap, gpa: std.mem.Allocator, from: Node, to: Node, on: bool) void {
+    const idx = slotIndex(from, to) orelse return;
+    const bit: u8 = @as(u8, 1) << idx;
+    if (on) {
+        const gop = map.getOrPut(gpa, from) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.nodes[idx] = to;
+        gop.value_ptr.mask |= bit;
+    } else if (map.getPtr(from)) |s| {
+        s.mask &= ~bit;
+        if (s.mask == 0) _ = map.swapRemove(from);
+    }
+}
+
+/// Record or drop the two directed slots of `link`.
+pub fn bindSlot(map: *SlotMap, gpa: std.mem.Allocator, link: Link, on: bool) void {
+    const ends = link.ends();
+    bindOne(map, gpa, ends[0], ends[1], on);
+    bindOne(map, gpa, ends[1], ends[0], on);
+}
+
+/// Replace `map` with the slots implied by `links`.
+pub fn fillSlots(map: *SlotMap, gpa: std.mem.Allocator, links: *const Links) !void {
+    map.clearRetainingCapacity();
+    try map.ensureTotalCapacity(gpa, links.count() * 2);
+    for (links.keys()) |l| {
+        const ends = l.ends();
+        bindOne(map, gpa, ends[0], ends[1], true);
+        bindOne(map, gpa, ends[1], ends[0], true);
+    }
+}
+
 fn isSource(t: Tile, gates: *const GateStates, n: Node) bool {
     return switch (t.kind) {
         .toggle, .input => t.on != 0,
@@ -83,8 +164,21 @@ pub fn linkedNeighbours(n: Node, links: *const Links) Neighbours {
     return out;
 }
 
-/// One flood fill from every current source.
-fn flood(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const Links, gates: *const GateStates, out: *Powered, queue: *std.ArrayList(Node)) !void {
+fn neighboursOf(slots: *const SlotMap, n: Node) Neighbours {
+    const s = slots.get(n) orelse return .{};
+    var out: Neighbours = .{};
+    var mask = s.mask;
+    while (mask != 0) {
+        const i: usize = @ctz(mask);
+        out.buf[out.len] = s.nodes[i];
+        out.len += 1;
+        mask &= mask - 1;
+    }
+    return out;
+}
+
+/// One flood fill from every current source. Hops read `slots`, not the link map.
+fn flood(gpa: std.mem.Allocator, tiles: *const Tiles, slots: *const SlotMap, gates: *const GateStates, out: *Powered, queue: *std.ArrayList(Node)) !void {
     out.clearRetainingCapacity();
     queue.clearRetainingCapacity();
 
@@ -96,7 +190,7 @@ fn flood(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const Links, gates
 
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
-        const ns = linkedNeighbours(queue.items[head], links);
+        const ns = neighboursOf(slots, queue.items[head]);
         for (ns.slice()) |n| {
             const t = tiles.get(n) orelse continue;
             const pass = conducts(t);
@@ -124,11 +218,18 @@ fn anchorLess(_: void, a: Cell, b: Cell) bool {
 }
 
 /// Recompute `out` = every powered node (sources included), settling gate
-/// outputs in `gates` along the way.
-pub fn computePowered(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const Links, gates: *GateStates, out: *Powered) !void {
+/// outputs in `gates` along the way. `scratch` is cleared and reused.
+/// `slots`, when set, is the caller's neighbour index; otherwise the slots
+/// are built once from `links` into `scratch`.
+pub fn computePoweredReuse(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const Links, gates: *GateStates, out: *Powered, scratch: *Scratch, slots: ?*const SlotMap) !void {
+    const use_slots = if (slots) |s| s else blk: {
+        try fillSlots(&scratch.slots, gpa, links);
+        break :blk &scratch.slots;
+    };
+
     // Gates present, in a fixed order every client agrees on.
-    var anchors: std.ArrayList(Cell) = .empty;
-    defer anchors.deinit(gpa);
+    const anchors = &scratch.anchors;
+    anchors.clearRetainingCapacity();
     for (tiles.keys(), tiles.values()) |n, t| {
         if (t.kind == .nand and t.part == 0 and n.layer == .top) try anchors.append(gpa, gate.anchorOf(n.cell, 0, gate.rotOf(t)));
     }
@@ -145,11 +246,10 @@ pub fn computePowered(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const
         if (!gop.found_existing) gop.value_ptr.* = true;
     }
 
-    var queue: std.ArrayList(Node) = .empty;
-    defer queue.deinit(gpa);
+    const queue = &scratch.queue;
     var step: usize = 0;
     while (true) : (step += 1) {
-        try flood(gpa, tiles, links, gates, out, &queue);
+        try flood(gpa, tiles, use_slots, gates, out, queue);
         if (step >= max_steps) return;
         const flipped = for (anchors.items) |a| {
             const rot = gateRot(tiles, a).?;
@@ -164,6 +264,14 @@ pub fn computePowered(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const
         } else false;
         if (!flipped) return;
     }
+}
+
+/// Recompute power with a fresh scratch list. Prefer `computePoweredReuse`
+/// when the same lists can be kept across calls.
+pub fn computePowered(gpa: std.mem.Allocator, tiles: *const Tiles, links: *const Links, gates: *GateStates, out: *Powered) !void {
+    var scratch: Scratch = .{};
+    defer scratch.deinit(gpa);
+    try computePoweredReuse(gpa, tiles, links, gates, out, &scratch, null);
 }
 
 // ---------------------------------------------------------------- tests
