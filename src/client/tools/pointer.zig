@@ -139,7 +139,7 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
         return;
     }
     if (p.button == .right) {
-        if (!ed.removeBoardAt(cell)) _ = ed.removeModuleAt(cell);
+        if (!ed.removePinAt(cell)) _ = ed.removeModuleAt(cell);
         return;
     }
     if (p.button != .left) return;
