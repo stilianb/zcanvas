@@ -61,4 +61,7 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
+    // Server tests (persistence, room validation).
+    const server_tests = b.addTest(.{ .root_module = server_mod });
+    test_step.dependOn(&b.addRunArtifact(server_tests).step);
 }
