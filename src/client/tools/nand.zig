@@ -4,6 +4,7 @@
 //! - R / Shift+R: rotate the gate to place clockwise / counter-clockwise.
 //! - Left click: place (only if all 9 cells are free).
 //! - Right click: remove the gate under the pointer (any of its cells).
+//! - Not inside a pasted module (not-allowed cursor there).
 const Tool = @import("../Tool.zig");
 const Editor = @import("../Editor.zig");
 const gpu = @import("../gpu.zig");
@@ -19,6 +20,7 @@ pub const tool: Tool = .{
     .css_cursor = "crosshair",
     .drawIcon = drawIcon,
     .pointerDown = pointerDown,
+    .pointerMove = pointerMove,
     .drawOverlay = drawOverlay,
     .rotate = rotate,
 };
@@ -34,6 +36,10 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
         .right => if (ed.tileAt(cell)) |t| if (t.kind == .nand) ed.clearCell(cell),
         else => {},
     }
+}
+
+fn pointerMove(ed: *Editor, p: input.Pointer) void {
+    ed.setCursor(if (ed.locked(grid.cellAt(p.wx, p.wy))) "not-allowed" else "crosshair");
 }
 
 /// Ghost of the gate a click would place; red outline when it doesn't fit.

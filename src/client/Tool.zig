@@ -49,6 +49,9 @@ rotate: ?*const fn (ed: *Editor, dir: i8) void = null,
 /// The tool is being switched away from: drop any in-progress interaction.
 deactivate: *const fn (ed: *Editor) void = ignoreEditor,
 
+/// Escape: abandon a drag in progress, if any. Returns whether there was one.
+cancel: *const fn (ed: *Editor) bool = ignoreCancel,
+
 pub const Options = struct {
     count: usize,
     /// Draw item `i` into the square at `pos` (screen px) of side `size`.
@@ -61,3 +64,6 @@ fn noIcon(_: *gpu.Batch, _: [2]f32, _: f32, _: u32, _: f32) void {}
 fn ignorePointer(_: *Editor, _: input.Pointer) void {}
 fn ignoreDraw(_: *Editor, _: *gpu.Batch) void {}
 fn ignoreEditor(_: *Editor) void {}
+fn ignoreCancel(_: *Editor) bool {
+    return false;
+}

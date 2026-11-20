@@ -3,6 +3,8 @@
 //!   Replacing a wire keeps its connections.
 //! - Left click a toggle: flip it.
 //! - Right click: clear the cell (both layers).
+//! - Nothing is placed or erased inside a pasted module (not-allowed
+//!   cursor); its toggles still flip.
 //! Connect toggles with the wire tool by dragging from or into them.
 const Tool = @import("../Tool.zig");
 const Editor = @import("../Editor.zig");
@@ -27,6 +29,7 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
     switch (p.button) {
         .left => {
             if (ed.flipToggle(cell)) return;
+            if (ed.locked(cell)) return;
             // Place on empty cells, or replace a wire (keeping its links).
             if (ed.tileAt(cell)) |t| if (t.kind != .wire) return;
             ed.setTile(.top(cell), .{ .kind = .toggle });
@@ -38,13 +41,15 @@ fn pointerDown(ed: *Editor, p: input.Pointer) void {
 
 fn pointerMove(ed: *Editor, p: input.Pointer) void {
     // A hand over existing toggles: clicking flips rather than places.
-    ed.setCursor(if (ed.isFlippable(grid.cellAt(p.wx, p.wy))) "pointer" else "crosshair");
+    const cell = grid.cellAt(p.wx, p.wy);
+    ed.setCursor(if (ed.isFlippable(cell)) "pointer" else if (ed.locked(cell)) "not-allowed" else "crosshair");
 }
 
 /// Preview the toggle a click would place: on empty cells and wires (none
 /// over a toggle, where a click flips it, or over other components).
 fn drawOverlay(ed: *Editor, b: *gpu.Batch) void {
     const cell = ed.hoveredCell() orelse return;
+    if (ed.locked(cell)) return;
     if (ed.tileAt(cell)) |t| if (t.kind != .wire) return;
     Editor.drawTile(b, grid.origin(cell), grid.size, .{ .kind = .toggle }, .top, 0, false, theme.preview_alpha);
 }

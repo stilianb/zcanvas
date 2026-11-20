@@ -30,6 +30,7 @@ const clipboard = @import("clipboard.zig");
 const custom = @import("custom.zig");
 const panels = @import("panels.zig");
 const frame_mod = @import("frame.zig");
+const pinwire = @import("pinwire.zig");
 const font = @import("font.zig");
 const input = @import("input.zig");
 const tools = @import("tools.zig");
@@ -100,6 +101,10 @@ board_fingerprint: u64 = 0,
 /// instead of `powered` / `gate_states`).
 run_powered: circuit.Powered = .empty,
 run_gates: circuit.GateStates = .empty,
+/// A truth table row clicked to show on the board (see `peekRow`).
+peek: ?struct { uid: u32, fingerprint: u64, row: usize } = null,
+/// PLAY was refused for this board and circuit: an output isn't wired.
+unwired: ?struct { uid: u32, fingerprint: u64 } = null,
 /// What's selected with the pointer tool (see selection.zig).
 selected: selection.Selection = .{},
 /// What Ctrl/Cmd+C copied (see clipboard.zig): cells relative to its
@@ -170,6 +175,10 @@ now: f64 = 0,
 last_time: f64 = 0,
 status_buf: [192]u8 = undefined,
 status_len: usize = 0,
+/// A short message shown in the status bar until `flash_until` (see `flash`).
+flash_buf: [40]u8 = undefined,
+flash_len: usize = 0,
+flash_until: f64 = 0,
 
 css_cursor: []const u8 = "",
 
@@ -468,11 +477,60 @@ pub fn togglePlay(ed: *Editor, instant: bool) void {
         ed.run.clear();
     } else if (ed.activeBoard()) |board| {
         if (board.isCustom()) return; // no truth table to run
-        if (!ed.run.running()) ed.run.start(board.uid, ed.board_fingerprint, board.challenge().table);
+        if (!ed.run.running()) {
+            // An unwired output reads 0 and would pass rows by accident.
+            if (challenge.unwiredOutput(&ed.links, board) != null) {
+                ed.unwired = .{ .uid = board.uid, .fingerprint = ed.board_fingerprint };
+                ed.flash("OUTPUT NOT WIRED");
+                return;
+            }
+            ed.run.start(board.uid, ed.board_fingerprint, board.challenge().table);
+        }
         if (instant) ed.run.finish(ed, rowBits);
     }
+    ed.peek = null;
     ed.updateSaveState();
     ed.rebuild();
+}
+
+/// Whether PLAY was refused on `board`, as it is, for an unwired output.
+fn refusedUnwired(ed: *const Editor, board: *const challenge.Board) bool {
+    const u = ed.unwired orelse return false;
+    return ed.isActive(board) and u.uid == board.uid and u.fingerprint == ed.board_fingerprint;
+}
+
+/// A click on truth table row `k`: show that row on the active board, as one
+/// PLAY step would (locally; nothing is sent, so others keep seeing the real
+/// pins). Clicking the row on show again goes back to the live circuit.
+/// Ignored while PLAY runs.
+pub fn peekRow(ed: *Editor, k: usize) void {
+    ed.refreshPower();
+    if (ed.run.running()) return;
+    const board = ed.activeBoard() orelse return;
+    if (board.isCustom() or k >= challenge.combos(board.challenge())) return;
+    ed.rebuild();
+    if (ed.peekedRow() == k) {
+        ed.peek = null;
+        return;
+    }
+    _ = ed.rowBits(k);
+    ed.peek = .{ .uid = board.uid, .fingerprint = ed.board_fingerprint, .row = k };
+}
+
+/// The clicked row on show (see `peekRow`), if it's still for the active
+/// board's circuit as it is.
+fn peekedRow(ed: *const Editor) ?usize {
+    const p = ed.peek orelse return null;
+    const board = ed.activeBoard() orelse return null;
+    if (p.uid != board.uid or p.fingerprint != ed.board_fingerprint) return null;
+    return p.row;
+}
+
+/// The row drawn on the active board instead of the live circuit: PLAY's
+/// row on show, or a clicked one.
+fn shownRow(ed: *const Editor) ?usize {
+    if (ed.activeBoard() == null) return null;
+    return ed.run.current() orelse ed.peekedRow();
 }
 
 /// Evaluate row `k` of the active board into `run_powered` / `run_gates`.
@@ -502,9 +560,10 @@ fn updateRun(ed: *Editor) void {
     }
 }
 
-/// Whether the board is drawn from the PLAY run, not the live circuit.
+/// Whether the board is drawn from the PLAY run (or a clicked row), not
+/// the live circuit.
 fn showingRun(ed: *const Editor) bool {
-    return ed.run.current() != null and ed.activeBoard() != null;
+    return ed.shownRow() != null;
 }
 
 /// Whether you created the frame with this uid (see `frame_mod.owner`).
@@ -752,9 +811,15 @@ pub fn pasteCustom(ed: *Editor, i: u8, center: grid.Cell) bool {
     return ed.pasteModule(&c.bp, protocol.custom_challenge, c.name, center);
 }
 
+/// Whether a component fits as a module at `origin`: its area is empty
+/// and overlaps no other module.
+fn moduleFits(ed: *const Editor, bp: *const blueprint.Blueprint, origin: grid.Cell) bool {
+    return clipboard.moduleFits(ed.world(), origin, bp.size);
+}
+
 fn pasteModule(ed: *Editor, bp: *const blueprint.Blueprint, id: u8, name: protocol.Name, center: grid.Cell) bool {
     const origin = bp.originForCenter(center);
-    if (!bp.fits(&ed.tiles, origin, false)) return false;
+    if (!ed.moduleFits(bp, origin)) return false;
     ed.setFrame(.{ .uid = ed.newFrameUid(), .kind = .module, .challenge = id, .anchor = origin, .size = bp.size, .name = name }, true);
     for (bp.pins.items) |p| ed.setTile(.top(blueprint.shift(p.cell, origin)), .{ .kind = .port, .color = id, .part = p.index, .rot = p.kind });
     ed.pasteCircuit(bp, origin);
@@ -820,6 +885,7 @@ fn clickItem(ed: *Editor, item: panels.Item) void {
             return;
         }
     }
+    ed.flash("NO ROOM");
 }
 
 /// Ghost of what dropping `item` on `cell` would place.
@@ -839,7 +905,7 @@ fn drawItemGhost(ed: *Editor, b: *gpu.Batch, item: panels.Item, cell: grid.Cell)
             const id = if (item == .component) item.component else protocol.custom_challenge;
             const name: protocol.Name = if (item == .custom) ed.customs.items[item.custom].name else @splat(0);
             const origin = bp.originForCenter(cell);
-            const fits = bp.fits(&ed.tiles, origin, false);
+            const fits = ed.moduleFits(bp, origin);
             drawModule(b, .{ .uid = 0, .kind = .module, .challenge = id, .anchor = origin, .size = bp.size, .name = name }, if (fits) theme.gate else theme.red, theme.preview_alpha, d);
             drawBlueprint(b, bp, id, origin, true);
         },
@@ -957,9 +1023,26 @@ pub fn setTile(ed: *Editor, node: grid.Node, tile: protocol.Tile) void {
     ed.rebuild();
 }
 
+/// Whether `c` is inside a pasted module. Its cells change only with the
+/// module as a whole (move, delete, copy), never one at a time: tools don't
+/// erase or place there.
+pub fn locked(ed: *const Editor, c: grid.Cell) bool {
+    return frame_mod.moduleAt(&ed.frames, c) != null;
+}
+
+/// Whether both cells are inside the same (outermost) module, so a link
+/// between them would change its interior.
+pub fn sameModule(ed: *const Editor, a: grid.Cell, b: grid.Cell) bool {
+    const ma = frame_mod.moduleAt(&ed.frames, a) orelse return false;
+    const mb = frame_mod.moduleAt(&ed.frames, b) orelse return false;
+    return ma.uid == mb.uid;
+}
+
 /// Clear both layers of a cell (and every link touching them). If the top
-/// tile is part of a gate, the whole gate goes.
+/// tile is part of a gate, the whole gate goes. Cells inside a module are
+/// left alone (see `locked`).
 pub fn clearCell(ed: *Editor, cell: grid.Cell) void {
+    if (ed.locked(cell)) return;
     ed.setTile(.under(cell), .{ .kind = .none });
     // Challenge pins go with their board, and a component's ports with the
     // component.
@@ -990,10 +1073,12 @@ pub fn placeGate(ed: *Editor, anchor: grid.Cell, rot: gate.Rot) bool {
     return true;
 }
 
-/// Whether the gate square at `anchor` is free (the same for any rotation).
+/// Whether the gate square at `anchor` is free (the same for any rotation)
+/// and outside modules.
 pub fn gateFits(ed: *const Editor, anchor: grid.Cell) bool {
     for (0..gate.parts) |p| {
-        if (ed.hasTile(gate.partCell(anchor, @intCast(p), 0))) return false;
+        const c = gate.partCell(anchor, @intCast(p), 0);
+        if (ed.hasTile(c) or ed.locked(c)) return false;
     }
     return true;
 }
@@ -1034,27 +1119,41 @@ pub fn flipToggle(ed: *Editor, cell: grid.Cell) bool {
 /// Returns false (and changes nothing) if a destination cell is taken. The
 /// selection follows the move.
 pub fn moveSelection(ed: *Editor, d: grid.Cell) bool {
-    const w = ed.world();
-    selection.prune(w, &ed.selected);
+    selection.prune(ed.world(), &ed.selected);
     if (d.x == 0 and d.y == 0) return true;
-    if (!selection.canMove(w, &ed.selected, d)) return false;
+    return ed.transformSelection(.shift(d));
+}
+
+/// Turn the selection a quarter turn about its center (`dir` 1 = clockwise,
+/// -1 = counter-clockwise): gates turn, wires, links and modules follow.
+/// Refused, with a message, if a cell it would land on is taken.
+pub fn rotateSelection(ed: *Editor, dir: i8) bool {
+    selection.prune(ed.world(), &ed.selected);
+    const t = selection.rotation(ed.world(), &ed.selected, dir) orelse return false;
+    if (ed.transformSelection(t)) return true;
+    ed.flash("NO ROOM TO ROTATE");
+    return false;
+}
+
+/// Move / turn everything selected by `t` (see selection.Transform), keeping
+/// links between moved nodes. Returns false (and changes nothing) if a
+/// destination cell is taken.
+fn transformSelection(ed: *Editor, t: selection.Transform) bool {
+    const w = ed.world();
+    if (!selection.canApply(w, &ed.selected, t)) return false;
     var p = selection.plan(ed.gpa, w, &ed.selected) catch return false;
     defer p.deinit(ed.gpa);
     // Remove first (dropping every touching link), then place, then relink,
     // so overlapping source and destination cells work out.
     for (p.nodes.items) |op| ed.setTile(op.node, .{ .kind = .none });
-    for (p.nodes.items) |op| ed.setTile(selection.shiftedNode(op.node, d), op.tile);
+    for (p.nodes.items) |op| ed.setTile(t.node(op.node), t.tile(op.tile));
     for (p.links.items) |l| {
-        const e = selection.shiftLink(l, d).ends();
+        const e = t.link(l).ends();
         ed.setLink(e[0], e[1], true);
     }
-    for (p.frames.items) |f| {
-        var moved = f;
-        moved.anchor = selection.shifted(f.anchor, d);
-        ed.setFrame(moved, true);
-    }
+    for (p.frames.items) |f| ed.setFrame(t.frame(f), true);
     var cells: selection.Cells = .empty;
-    for (ed.selected.cells.keys()) |c| cells.put(ed.gpa, selection.shifted(c, d), {}) catch {};
+    for (ed.selected.cells.keys()) |c| cells.put(ed.gpa, t.cell(c), {}) catch {};
     ed.selected.cells.deinit(ed.gpa);
     ed.selected.cells = cells;
     ed.rebuild();
@@ -1248,17 +1347,38 @@ pub fn canMovePin(ed: *const Editor, from: grid.Cell, to: grid.Cell) bool {
     return frame_mod.onBorder(f, to) and ed.cellFree(to, false);
 }
 
-/// Move a challenge pin along its board's border. Its links are dropped.
+/// Move a challenge pin along its board's border. Its wires follow where
+/// they can (see pinwire.zig); `pinPlan` says how many links would be lost.
 pub fn movePin(ed: *Editor, from: grid.Cell, to: grid.Cell) bool {
     if (!ed.canMovePin(from, to)) return false;
     if (grid.eql(from, to)) return true;
-    const t = ed.tileAt(from).?;
-    ed.setTile(.top(from), .{ .kind = .none });
-    ed.setTile(.top(to), t);
+    ed.applyPinMoves(&.{.{ .from = from, .to = to }});
     return true;
 }
 
-pub const PinMove = struct { from: grid.Cell, to: grid.Cell };
+pub const PinMove = pinwire.Move;
+
+/// How moving pins keeps their wires attached (null if out of memory).
+/// Free it with `deinit(ed.gpa)`.
+pub fn pinPlan(ed: *const Editor, moves: []const PinMove) ?pinwire.Plan {
+    return pinwire.plan(ed.gpa, &ed.tiles, &ed.links, moves) catch null;
+}
+
+/// Move pins all at once (every destination checked free), laying wire so
+/// their links survive where possible.
+fn applyPinMoves(ed: *Editor, moves: []const PinMove) void {
+    var p = ed.pinPlan(moves) orelse pinwire.Plan{};
+    defer p.deinit(ed.gpa);
+    var tiles: [max_pins]protocol.Tile = undefined;
+    for (moves, 0..) |m, i| tiles[i] = ed.tileAt(m.from).?;
+    for (moves) |m| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.from), .{ .kind = .none });
+    for (moves, 0..) |m, i| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.to), tiles[i]);
+    for (p.wires.items) |w| ed.setTile(.top(w.cell), .{ .kind = .wire, .color = w.color });
+    for (p.links.items) |l| {
+        const e = l.ends();
+        ed.setLink(e[0], e[1], true);
+    }
+}
 pub const max_pins = protocol.max_challenge_inputs + protocol.max_challenge_outputs;
 
 /// Where each pin of `board` goes if it's resized to `size`: pins on the
@@ -1296,14 +1416,12 @@ pub fn resizePlan(ed: *const Editor, board: *const challenge.Board, size: grid.C
     return n;
 }
 
-/// Resize `board` to `size` (see `resizePlan`). Moved pins lose their links.
+/// Resize `board` to `size` (see `resizePlan`). Moved pins keep their wires
+/// where they can (see `applyPinMoves`).
 pub fn resizeBoard(ed: *Editor, board: challenge.Board, size: grid.Cell) bool {
     var moves: [max_pins]PinMove = undefined;
     const n = ed.resizePlan(&board, size, &moves) orelse return false;
-    var tiles: [max_pins]protocol.Tile = undefined;
-    for (moves[0..n], 0..) |m, i| tiles[i] = ed.tileAt(m.from).?;
-    for (moves[0..n]) |m| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.from), .{ .kind = .none });
-    for (moves[0..n], 0..) |m, i| if (!grid.eql(m.from, m.to)) ed.setTile(.top(m.to), tiles[i]);
+    ed.applyPinMoves(moves[0..n]);
     var f = board.frame();
     f.size = size;
     ed.setFrame(f, true);
@@ -1618,15 +1736,16 @@ pub fn pointerDown(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: in
                 .close_challenge => ed.closeBoard(),
                 .save_challenge => ed.saveActive(),
                 .play => ed.togglePlay(mods.shift),
-                .edit_component => |id| _ = ed.openComponent(id),
-                .edit_custom => |i| _ = ed.openCustom(i),
+                .table_row => |k| ed.peekRow(k),
+                .edit_component => |id| if (!ed.openComponent(id)) ed.flash("NO ROOM"),
+                .edit_custom => |i| if (!ed.openCustom(i)) ed.flash("NO ROOM"),
                 .delete_custom => |i| {
                     if (std.meta.eql(pending, @as(?panels.Item, .{ .custom = i }))) ed.deleteCustom(i) else ed.pending_delete = .{ .custom = i };
                 },
                 .delete_component => |id| {
                     if (std.meta.eql(pending, @as(?panels.Item, .{ .component = id }))) ed.deleteComponent(id) else ed.pending_delete = .{ .component = id };
                 },
-                .new_custom => _ = ed.newCustomBoard(),
+                .new_custom => if (!ed.newCustomBoard()) ed.flash("NO ROOM"),
                 .custom_name => ed.name_focus = ed.activeCustom() != null,
                 .add_pin => |kind| _ = ed.addCustomPin(kind),
                 .help => ed.help_open = true,
@@ -1697,7 +1816,7 @@ pub fn pointerUp(ed: *Editor, sx: f32, sy: f32, button: input.Button, mods: inpu
         if (!drag.dragging) {
             ed.clickItem(drag.item);
         } else if (ed.hover_cell) |cell| {
-            _ = ed.placeItem(drag.item, cell);
+            if (!ed.placeItem(drag.item, cell)) ed.flash("NO ROOM");
         }
         ed.toolbar_hover = ed.uiHit(sx, sy);
         if (ed.toolbar_hover != null) ed.setCursor("pointer") else ed.syncCursor();
@@ -1829,6 +1948,43 @@ pub fn keyUp(ed: *Editor, k: input.Key) bool {
     return true;
 }
 
+/// Escape: abandon a panel item drag, the tool's drag (marquee, move, pin,
+/// resize) or a pending paste, changing nothing; with none of those, clear
+/// the selection.
+fn cancel(ed: *Editor) void {
+    if (ed.ui_drag != null) {
+        ed.ui_drag = null;
+        ed.syncCursor();
+        ed.rebuild();
+        return;
+    }
+    if (ed.pointer_owner) |id| if (tools.get(id).cancel(ed)) {
+        ed.syncCursor();
+        return;
+    };
+    if (ed.pasting) return ed.cancelPaste();
+    if (ed.tool() == .pointer) {
+        ed.selected.clear();
+        ed.rebuild();
+    }
+}
+
+/// How long a `flash` message stays up (ms).
+const flash_ms: f64 = 2000;
+
+/// Show a short message (e.g. NO ROOM) in the status bar for a moment.
+pub fn flash(ed: *Editor, msg: []const u8) void {
+    const n = @min(msg.len, ed.flash_buf.len);
+    @memcpy(ed.flash_buf[0..n], msg[0..n]);
+    ed.flash_len = n;
+    ed.flash_until = ed.now + flash_ms;
+    ed.rebuild();
+}
+
+fn flashing(ed: *const Editor) bool {
+    return ed.flash_len > 0 and ed.now < ed.flash_until;
+}
+
 fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
     const cx = ed.width / 2;
     const cy = ed.height / 2;
@@ -1855,12 +2011,9 @@ fn runAction(ed: *Editor, action: bindings.Action, k: input.Key) void {
         .undo => ed.undo(),
         .redo => ed.redo(),
         .duplicate => if (ed.tool() == .pointer) {
-            _ = ed.duplicateSelection();
+            if (!ed.duplicateSelection() and !ed.selected.isEmpty()) ed.flash("NO ROOM");
         },
-        .cancel => if (ed.pasting) ed.cancelPaste() else if (ed.tool() == .pointer) {
-            ed.selected.clear();
-            ed.rebuild();
-        },
+        .cancel => ed.cancel(),
         .play => |instant| if (!k.repeat) ed.togglePlay(instant),
         .zoom_in => {
             ed.stopFollowing();
@@ -1979,6 +2132,8 @@ fn updateStatus(ed: *Editor) void {
         "OFFLINE - RECONNECTING"
     else if (ed.my_id == 0)
         "CONNECTING"
+    else if (ed.flashing())
+        ed.flash_buf[0..ed.flash_len]
     else blk: {
         var w: std.Io.Writer = .fixed(&buf);
         var lb: [16]u8 = undefined;
@@ -2050,7 +2205,7 @@ fn buildBatch(ed: *Editor) void {
             var tile = live;
             // During PLAY, pins and toggles show the row on show (locally).
             if (run_view and (tile.kind == .toggle or tile.kind == .input)) {
-                tile.on = @intFromBool(challenge.sourceOnDuring(ed.activeBoard().?, ed.run.row, tile));
+                tile.on = @intFromBool(challenge.sourceOnDuring(ed.activeBoard().?, ed.shownRow().?, tile));
             }
             if (tile.kind == .nand) {
                 // One sprite for the whole gate, emitted from its anchor.
@@ -2115,7 +2270,7 @@ fn buildBatch(ed: *Editor) void {
         b.rect(origin, .{ 0, 0 }, .{ sb.name_w, sb.h }, @round(4 * d), theme.surface0);
     }
     if (ed.my_id != 0) b.rect(origin, .{ sb.pad, sb.pad }, .{ sb.th, sb.th }, @round(d), theme.userColor(ed.my_id));
-    b.text(origin, .{ sb.pad + sb.swatch, sb.pad }, cell, status, if (ed.connected) theme.subtext else theme.red);
+    b.text(origin, .{ sb.pad + sb.swatch, sb.pad }, cell, status, if (ed.connected and !ed.flashing()) theme.subtext else theme.red);
     ed.drawPresenceList(sb);
 
     ed.drawToolbar();
@@ -2478,6 +2633,7 @@ fn drawCustomTitle(b: *gpu.Batch, board: *const challenge.Board, state: SaveStat
 /// The truth table, right of the board: one row per input combination.
 /// Until PLAY runs, rows are neutral (not run). During a run the row on
 /// show is highlighted, and rows turn green or red as they're evaluated.
+/// Clicking a row shows it on the board (see `peekRow`).
 fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Board) void {
     // Someone else's board: its title says whose it is instead of a status
     // (its run, save state and prompts are its owner's, not ours).
@@ -2490,14 +2646,12 @@ fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Bo
     if (board.isCustom()) return drawCustomTitle(b, board, if (ed.isActive(board)) ed.save_state else .none);
     const c = board.challenge();
     const total = challenge.combos(c);
-    // Results only count for the active board's circuit as it is.
-    const have = ed.isActive(board) and ed.run.isFor(board.uid, ed.board_fingerprint);
-    const run: playback.Run = if (have) ed.run else .{};
-    const current = run.current();
+    var rows = ed.tableRows(board);
+    const run = &rows.run;
 
     var buf: [32]u8 = undefined;
     const status: []const u8, const status_color: u32 = switch (run.state) {
-        .not_run => .{ "NOT RUN", theme.overlay0 },
+        .not_run => if (ed.refusedUnwired(board)) .{ "NOT WIRED", theme.red } else .{ "NOT RUN", theme.overlay0 },
         .running => .{ std.fmt.bufPrint(&buf, "RUN {d}/{d}", .{ run.row + 1, total }) catch "", theme.accent },
         .done => if (run.passed())
             // Passing, nothing saved yet: offer to keep it.
@@ -2512,76 +2666,43 @@ fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Bo
     }
     if (ed.isActive(board)) ed.drawPlayButton(b, board);
 
-    const o = grid.origin(.{ .x = board.anchor.x + board.size.x, .y = board.anchor.y });
-    const x = o[0] + grid.size;
-    const line = font.rows * board_text + 7;
-    var y = o[1] + grid.size;
+    const t = tableLayout(board);
+    var y = t.y;
     var row: [96]u8 = undefined;
     var w: std.Io.Writer = .fixed(&row);
 
     // Small tables: one spaced column per pin, e.g. "S1 S0 > 0 1 2 3".
     // Big ones: a legend, then rows of bits ("0110 > 0000001000000000").
-    const compact = c.inputs > 4 or c.outputs > 4;
-    if (compact) {
+    if (t.compact) {
         w.writeAll("IN:") catch {};
         for (0..c.inputs) |i| w.print(" {s}", .{challenge.inputName(c, i)}) catch {};
-        b.textWorld(.{ x, y }, board_text, w.buffered(), theme.subtext);
-        y += line;
+        b.textWorld(.{ t.x, y }, board_text, w.buffered(), theme.subtext);
+        y += t.line;
         w = .fixed(&row);
         w.writeAll("OUT:") catch {};
         for (0..c.outputs) |j| w.print(" {s}", .{challenge.outputName(c, j)}) catch {};
-        b.textWorld(.{ x, y }, board_text, w.buffered(), theme.subtext);
+        b.textWorld(.{ t.x, y }, board_text, w.buffered(), theme.subtext);
     } else {
         for (0..c.inputs) |i| w.print("{s} ", .{challenge.inputName(c, i)}) catch {};
         w.writeAll(">") catch {};
         for (0..c.outputs) |j| w.print(" {s}", .{challenge.outputName(c, j)}) catch {};
-        b.textWorld(.{ x, y }, board_text, w.buffered(), theme.subtext);
+        b.textWorld(.{ t.x, y }, board_text, w.buffered(), theme.subtext);
     }
-    y += line + 4;
 
-    // Up to 16 rows show in full. Bigger tables list only the row on show
-    // and the failing rows so far.
-    const all_rows = total <= 16;
-    const max_listed = 12;
-    var listed: usize = 0;
     var failing: usize = 0;
-    for (0..total) |k| {
-        const evaluated = run.rowEvaluated(k);
-        const ok = run.rowOk(k);
-        const on_show = current == k;
-        if (evaluated and !ok) failing += 1;
-        if (!all_rows and !on_show and (!evaluated or ok or listed >= max_listed)) continue;
+    for (0..total) |k| failing += @intFromBool(run.rowEvaluated(k) and !run.rowOk(k));
+    while (rows.next()) |k| {
         w = .fixed(&row);
-        if (compact) {
-            for (0..c.inputs) |i| w.print("{d}", .{@intFromBool(challenge.inputOn(c, k, i))}) catch {};
-            w.writeAll(" > ") catch {};
-            for (0..c.outputs) |j| w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
-            if (evaluated and !ok) {
-                w.writeAll("  GOT ") catch {};
-                for (0..c.outputs) |j| w.print("{d}", .{(run.got[k] >> @intCast(j)) & 1}) catch {};
-            }
-        } else {
-            for (0..c.inputs) |i| {
-                w.print("{d}", .{@intFromBool(challenge.inputOn(c, k, i))}) catch {};
-                w.splatByteAll(' ', challenge.inputName(c, i).len) catch {};
-            }
-            w.writeAll(">") catch {};
-            for (0..c.outputs) |j| {
-                w.splatByteAll(' ', challenge.outputName(c, j).len) catch {};
-                w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
-            }
-        }
-        const text = w.buffered();
-        if (on_show) {
+        const text = rowText(&w, c, k, run, t.compact);
+        const ry = t.rowY(rows.listed - 1);
+        if (rows.on_show == k) {
             const pad = board_text;
-            b.rectWorld(.{ x - pad, y - pad }, .{ font.width(text, board_text) + 2 * pad, font.rows * board_text + 2 * pad }, pad, theme.surface1);
+            b.rectWorld(.{ t.x - pad, ry - pad }, .{ font.width(text, board_text) + 2 * pad, font.rows * board_text + 2 * pad }, pad, theme.surface1);
         }
-        const color = if (!evaluated) theme.overlay0 else if (ok) theme.toggle_on else theme.red;
-        b.textWorld(.{ x, y }, board_text, text, color);
-        y += line;
-        listed += 1;
+        const color = if (!run.rowEvaluated(k)) theme.overlay0 else if (run.rowOk(k)) theme.toggle_on else theme.red;
+        b.textWorld(.{ t.x, ry }, board_text, text, color);
     }
-    if (!all_rows) {
+    if (!rows.all) {
         w = .fixed(&row);
         var color = theme.subtext;
         switch (run.state) {
@@ -2593,14 +2714,114 @@ fn drawBoardResults(ed: *const Editor, b: *gpu.Batch, board: *const challenge.Bo
             .done => if (failing == 0) {
                 w.print("ALL {d} ROWS PASS", .{total}) catch {};
                 color = theme.toggle_on;
-            } else if (failing > max_listed) {
-                w.print("+{d} MORE FAILING", .{failing - max_listed}) catch {};
+            } else if (failing > TableRows.max_listed) {
+                w.print("+{d} MORE FAILING", .{failing - TableRows.max_listed}) catch {};
             } else {
                 w.print("{d} OF {d} ROWS FAIL", .{ failing, total }) catch {};
             },
         }
-        b.textWorld(.{ x, y }, board_text, w.buffered(), color);
+        b.textWorld(.{ t.x, t.rowY(rows.listed) }, board_text, w.buffered(), color);
     }
+}
+
+/// Where a board's truth table goes (world units).
+const TableLayout = struct {
+    /// Left edge of the text, and the top of the legend.
+    x: f32,
+    y: f32,
+    line: f32,
+    /// Bits-only rows, after an IN / OUT legend (more than 4 pins a side).
+    compact: bool,
+
+    /// Top of the `i`th listed row.
+    fn rowY(t: TableLayout, i: usize) f32 {
+        const legend: f32 = if (t.compact) 2 else 1;
+        return t.y + legend * t.line + 4 + @as(f32, @floatFromInt(i)) * t.line;
+    }
+};
+
+fn tableLayout(board: *const challenge.Board) TableLayout {
+    const c = board.challenge();
+    const o = grid.origin(.{ .x = board.anchor.x + board.size.x, .y = board.anchor.y });
+    return .{ .x = o[0] + grid.size, .y = o[1] + grid.size, .line = font.rows * board_text + 7, .compact = c.inputs > 4 or c.outputs > 4 };
+}
+
+/// The rows a board's table lists, in order. Up to 16 rows show in full;
+/// bigger tables list only the row on show and the failing rows so far.
+const TableRows = struct {
+    /// The results shown (empty unless they're for this board's circuit).
+    run: playback.Run,
+    total: usize,
+    all: bool,
+    /// The row highlighted: PLAY's row on show, or the clicked one.
+    on_show: ?usize,
+    k: usize = 0,
+    listed: usize = 0,
+
+    const max_listed = 12;
+
+    fn next(it: *TableRows) ?usize {
+        while (it.k < it.total) {
+            const k = it.k;
+            it.k += 1;
+            const listable = it.all or it.on_show == k or (it.run.rowEvaluated(k) and !it.run.rowOk(k) and it.listed < max_listed);
+            if (!listable) continue;
+            it.listed += 1;
+            return k;
+        }
+        return null;
+    }
+};
+
+fn tableRows(ed: *const Editor, board: *const challenge.Board) TableRows {
+    const total = challenge.combos(board.challenge());
+    // Results only count for the active board's circuit as it is.
+    const have = ed.isActive(board) and ed.run.isFor(board.uid, ed.board_fingerprint);
+    const run: playback.Run = if (have) ed.run else .{};
+    const on_show = run.current() orelse if (ed.isActive(board)) ed.peekedRow() else null;
+    return .{ .run = run, .total = total, .all = total <= 16, .on_show = on_show };
+}
+
+/// Row `k` of the table as listed, e.g. "1 0 > 1" (and, in a compact table,
+/// what the circuit got if the row failed).
+fn rowText(w: *std.Io.Writer, c: *const challenge.Challenge, k: usize, run: *const playback.Run, compact: bool) []const u8 {
+    if (compact) {
+        for (0..c.inputs) |i| w.print("{d}", .{@intFromBool(challenge.inputOn(c, k, i))}) catch {};
+        w.writeAll(" > ") catch {};
+        for (0..c.outputs) |j| w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
+        if (run.rowEvaluated(k) and !run.rowOk(k)) {
+            w.writeAll("  GOT ") catch {};
+            for (0..c.outputs) |j| w.print("{d}", .{(run.got[k] >> @intCast(j)) & 1}) catch {};
+        }
+    } else {
+        for (0..c.inputs) |i| {
+            w.print("{d}", .{@intFromBool(challenge.inputOn(c, k, i))}) catch {};
+            w.splatByteAll(' ', challenge.inputName(c, i).len) catch {};
+        }
+        w.writeAll(">") catch {};
+        for (0..c.outputs) |j| {
+            w.splatByteAll(' ', challenge.outputName(c, j).len) catch {};
+            w.print("{d}", .{(c.table[k] >> @intCast(j)) & 1}) catch {};
+        }
+    }
+    return w.buffered();
+}
+
+/// The active board's table row under world point `p`, if any.
+fn tableRowAt(ed: *const Editor, p: [2]f32) ?usize {
+    const board = ed.activeBoard() orelse return null;
+    if (board.isCustom()) return null;
+    const t = tableLayout(board);
+    var rows = ed.tableRows(board);
+    var row: [96]u8 = undefined;
+    while (rows.next()) |k| {
+        var w: std.Io.Writer = .fixed(&row);
+        const text = rowText(&w, board.challenge(), k, &rows.run, t.compact);
+        const pad = board_text;
+        const y = t.rowY(rows.listed - 1);
+        if (inRect(p[0], p[1], t.x - pad, y - pad, font.width(text, board_text) + 2 * pad, t.line)) return k;
+    }
+    return null;
 }
 
 /// A 1-2 character label centered in the square at `pos` of side `box`.
@@ -2661,6 +2882,8 @@ pub const UiHit = union(enum) {
     save_challenge,
     /// PLAY / STOP above the active board (in world space).
     play,
+    /// A row of the active board's truth table (in world space).
+    table_row: usize,
     /// The edit / delete buttons on a challenge component's row (challenge
     /// id).
     edit_component: u8,
@@ -2761,6 +2984,7 @@ fn uiHit(ed: *const Editor, sx: f32, sy: f32) ?UiHit {
         const r = playButton(board);
         const w = ed.camera.toWorld(sx, sy);
         if (inRect(w[0], w[1], r[0], r[1], r[2], r[3])) return .play;
+        if (ed.tableRowAt(w)) |k| return .{ .table_row = k };
     };
     return null;
 }
