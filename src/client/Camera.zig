@@ -17,6 +17,10 @@ dpr: f32 = 1,
 
 /// Momentum, device px / second.
 velocity: [2]f32 = .{ 0, 0 },
+/// A direct pan or zoom (a drag, a trackpad wheel) happened outside
+/// `update`. The scene cache is already-rasterized pixels, so this has to
+/// be reported once or the picture stays put while the camera moves.
+changed: bool = false,
 /// Wheel pan not yet applied, device px.
 pan_pending: [2]f32 = .{ 0, 0 },
 /// Eased zoom target and the screen point it zooms around.
@@ -56,6 +60,7 @@ pub fn panBy(cam: *Camera, dsx: f32, dsy: f32) void {
     const s = cam.scale();
     cam.x -= dsx / s;
     cam.y -= dsy / s;
+    cam.changed = true;
 }
 
 /// Pan by a screen-space delta, eased over the next few frames.
@@ -71,6 +76,7 @@ pub fn zoomAt(cam: *Camera, sx: f32, sy: f32, factor: f32) void {
     const after = cam.toWorld(sx, sy);
     cam.x += before[0] - after[0];
     cam.y += before[1] - after[1];
+    cam.changed = true;
 }
 
 /// Ease the zoom by `factor` (relative to any zoom already in flight).
@@ -109,7 +115,11 @@ fn approach(rate: f32, dt: f32) f32 {
 
 /// Advance animations by `dt` seconds. Returns true if the camera moved.
 pub fn update(cam: *Camera, dt: f32, m: Motion) bool {
-    if (!cam.isMoving()) return false;
+    if (!cam.isMoving()) {
+        const direct = cam.changed;
+        cam.changed = false;
+        return direct;
+    }
 
     if (cam.zoom_goal) |goal| {
         const ratio = goal / cam.zoom;
@@ -138,6 +148,8 @@ pub fn update(cam: *Camera, dt: f32, m: Motion) bool {
         cam.velocity[1] *= decay;
         if (@abs(cam.velocity[0]) + @abs(cam.velocity[1]) < m.min_speed * cam.dpr) cam.velocity = .{ 0, 0 };
     }
+    // panBy/zoomAt above set this; the motion itself is the result.
+    cam.changed = false;
     return true;
 }
 
@@ -160,6 +172,16 @@ test "eased zoom converges to goal around anchor" {
     const after = cam.toWorld(300, 200);
     try std.testing.expectApproxEqAbs(anchor[0], after[0], 1e-2);
     try std.testing.expect(frames > 5 and frames < 120);
+}
+
+test "a drag pan is visible to the next update only" {
+    var cam: Camera = .{ .zoom = 1, .dpr = 1 };
+    cam.panBy(10, 0);
+    try std.testing.expect(cam.changed);
+    try std.testing.expectApproxEqAbs(@as(f32, -10), cam.x, 1e-4);
+    try std.testing.expect(cam.update(1.0 / 60.0, .{}));
+    try std.testing.expect(!cam.changed);
+    try std.testing.expect(!cam.update(1.0 / 60.0, .{}));
 }
 
 test "momentum decays to rest" {

@@ -2173,9 +2173,11 @@ pub fn frame(ed: *Editor, now: f64) FrameResult {
 
     if (ed.power_dirty) ed.refreshPower();
 
-    const cam_moved = ed.camera.update(dt, bindings.camera.motion);
+    // update() also reports a drag pan or trackpad zoom. Follow writes the
+    // camera itself, so it has to count here too: otherwise the cached
+    // scene is blitted and the picture stays put.
+    const cam_moved = ed.camera.update(dt, bindings.camera.motion) or ed.updateFollow();
     if (cam_moved) ed.needs_redraw = true;
-    if (ed.updateFollow()) ed.needs_redraw = true;
     ed.flush();
     ed.updateHover();
     ed.updateStatus();

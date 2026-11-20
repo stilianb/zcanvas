@@ -55,9 +55,10 @@ pub const Kind = enum(u8) {
     glyph = 2,
     /// Wire. `param` bits 0-3: arms from the center to the edge midpoints
     /// (1 = N, 2 = E, 4 = S, 8 = W); bits 4-7: stubs in those directions that
-    /// stop short of the edge. 3+ arms get a junction dot; no arms or stubs
-    /// draws a lone dot. Bit 8 (`wire_powered`): fully opaque; otherwise
-    /// drawn at `unpowered_opacity`.
+    /// stop short of the edge. Arms are one unioned stroke, so a bend or a
+    /// straight run stays a single line. No arms or stubs draws a lone dot.
+    /// Bit 8 (`wire_powered`): fully opaque; otherwise drawn at
+    /// `unpowered_opacity`.
     wire = 3,
     /// Toggle switch body: a pill with a knob; `param` bit 0 = on.
     toggle = 4,
@@ -104,7 +105,7 @@ pub fn gateRotation(rot: u2) u32 {
 /// `Kind.wire` param flag: the wire carries power.
 pub const wire_powered: u32 = 1 << 8;
 /// `Kind.wire` param flag: the wire passes under the cell's top tile (drawn
-/// with a gap in the middle and no junction dot).
+/// with a gap in the middle).
 pub const wire_under: u32 = 1 << 9;
 
 /// Opacity of wires that carry no power (powered wires are fully opaque).
@@ -250,26 +251,20 @@ pub const Batch = struct {
         });
     }
 
-    /// A wire in the world cell at `pos`. One tight quad per arm, plus a
-    /// junction dot when the old shader drew one.
+    /// A wire in the world cell at `pos`. One quad; the fragment shader
+    /// unions the arms so overlapping caps never double-blend into joints.
     pub fn wire(b: *Batch, pos: [2]f32, side: f32, param: u32, argb: u32) void {
-        const linked: u4 = @truncate(param);
-        const stubs: u4 = @truncate(param >> 4);
-        const flags = param & (wire_powered | wire_under);
-        const color = rgba8(argb);
-        var arms: u32 = 0;
-        inline for (0..4) |dir| {
-            const bit: u4 = @as(u4, 1) << @intCast(dir);
-            const is_linked = linked & bit != 0;
-            const is_stub = stubs & bit != 0;
-            if (is_linked or is_stub) {
-                b.strokeAt(pos, side, @as(u32, @intCast(dir)) | (if (is_linked) stroke_linked else 0) | flags, color);
-                if (is_linked) arms += 1;
-            }
-        }
-        const under = flags & wire_under != 0;
-        const lone = param & 0xff == 0;
-        if (!under and (arms >= 3 or lone)) b.strokeAt(pos, side, flags | stroke_dot, color);
+        b.push(.{
+            .p0 = pos,
+            .p1 = pos,
+            .t = .{ 0, 0 },
+            .offset = .{ 0, 0 },
+            .size = .{ side, side },
+            .color = rgba8(argb),
+            .kind = .wire,
+            .space = .world_rect,
+            .param = param,
+        });
     }
 
     /// A toggle switch body occupying the world rect at `pos`.
@@ -741,21 +736,20 @@ pub const sprite_fs =
     \\    float gap = under ? min(1.6 * w, 0.5 * c.x) : 0.0;
     \\    float stub = under ? 0.85 : 0.55;
     \\    float d = 1e9;
-    \\    int arms = 0;
     \\    for (int i = 0; i < 4; i++) {
     \\      vec2 start = c + dirs[i] * gap;
     \\      if ((v_param & (1u << uint(i))) != 0u) {
     \\        d = min(d, sdSegment(v_local, start, c + dirs[i] * c));
-    \\        arms++;
     \\      } else if ((v_param & (16u << uint(i))) != 0u) {
     \\        d = min(d, sdSegment(v_local, start, c + dirs[i] * c * stub));
     \\      }
     \\    }
-    \\    // Distance to the wire's outline (lines, plus a dot for junctions
-    \\    // with 3+ arms and for a lone, unconnected wire).
+    \\    // One stroke for every arm. A lone, unconnected wire is a dot of
+    \\    // the same thickness. Nothing is added at bends or junctions.
     \\    float edge = d - 0.5 * w;
-    \\    if (!under && (arms >= 3 || (v_param & 255u) == 0u)) edge = min(edge, length(v_local - c) - 1.1 * w);
+    \\    if (!under && (v_param & 255u) == 0u) edge = min(edge, length(v_local - c) - 0.5 * w);
     \\    float a = clamp(0.5 - edge, 0.0, 1.0);
+    \\    if (a == 0.0) discard;
     \\    // Powered: fully opaque. Unpowered: same color, lower opacity.
     \\    float opacity = (v_param & 256u) != 0u ? 1.0 : unpowered_opacity;
     \\    o_color = vec4(v_color.rgb, 1.0) * v_color.a * opacity * a;

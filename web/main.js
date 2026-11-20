@@ -228,6 +228,14 @@ const pos = (e) => {
   return [(e.clientX - r.left) * (canvas.width / r.width), (e.clientY - r.top) * (canvas.height / r.height)];
 };
 
+// Middle-click is pan. Without this, Firefox and Chrome start autoscroll
+// on mousedown and hold the gesture until that mode gives up.
+canvas.addEventListener("mousedown", (e) => {
+  if (e.button === 1) e.preventDefault();
+});
+canvas.addEventListener("auxclick", (e) => {
+  if (e.button === 1) e.preventDefault();
+});
 canvas.addEventListener("pointerdown", (e) => {
   canvas.focus();
   canvas.setPointerCapture(e.pointerId);
