@@ -57,8 +57,8 @@ pub const Kind = enum(u8) {
     /// (1 = N, 2 = E, 4 = S, 8 = W); bits 4-7: stubs in those directions that
     /// stop short of the edge. Arms are one unioned stroke, so a bend or a
     /// straight run stays a single line. No arms or stubs draws a lone dot.
-    /// Bit 8 (`wire_powered`): fully opaque; otherwise drawn at
-    /// `unpowered_opacity`.
+    /// Bit 8 (`wire_powered`): full color; otherwise dimmed toward the
+    /// background (`unpowered_mix`) while staying opaque.
     wire = 3,
     /// Toggle switch body: a pill with a knob; `param` bit 0 = on.
     toggle = 4,
@@ -108,8 +108,10 @@ pub const wire_powered: u32 = 1 << 8;
 /// with a gap in the middle).
 pub const wire_under: u32 = 1 << 9;
 
-/// Opacity of wires that carry no power (powered wires are fully opaque).
-pub const unpowered_opacity = "0.35";
+/// Blend factor toward the background for wires that carry no power (powered
+/// wires use their full color; unpowered wires stay opaque so overlapping
+/// strokes never double-blend).
+pub const unpowered_mix = "0.35";
 
 pub const Instance = extern struct {
     p0: [2]f32,
@@ -676,7 +678,7 @@ pub const sprite_fs =
     \\in vec2 v_sb;
     \\out vec4 o_color; // premultiplied alpha
     \\
-++ "const float unpowered_opacity = " ++ unpowered_opacity ++ ";\n" ++
+++ "const float unpowered_mix = " ++ unpowered_mix ++ ";\n" ++
     \\
     \\// Signed distance to a triangle (Inigo Quilez).
     \\float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
@@ -700,6 +702,12 @@ pub const sprite_fs =
     \\// Premultiplied "src over dst".
     \\vec4 over(vec4 src, vec4 dst) {
     \\  return src + dst * (1.0 - src.a);
+    \\}
+    \\
+    \\// Unpowered wires are desaturated and dimmed toward the background while
+    \\// staying opaque, so overlapping wires never double-blend.
+    \\vec3 wireColor(vec3 rgb, bool powered) {
+    \\  return powered ? rgb : mix(u_bg.rgb, rgb, unpowered_mix);
     \\}
     \\
     \\float sdSegment(vec2 p, vec2 a, vec2 b) {
@@ -750,16 +758,15 @@ pub const sprite_fs =
     \\    if (!under && (v_param & 255u) == 0u) edge = min(edge, length(v_local - c) - 0.5 * w);
     \\    float a = clamp(0.5 - edge, 0.0, 1.0);
     \\    if (a == 0.0) discard;
-    \\    // Powered: fully opaque. Unpowered: same color, lower opacity.
-    \\    float opacity = (v_param & 256u) != 0u ? 1.0 : unpowered_opacity;
-    \\    o_color = vec4(v_color.rgb, 1.0) * v_color.a * opacity * a;
+    \\    // Powered: full color. Unpowered: dimmed color, still opaque.
+    \\    vec3 rgb = wireColor(v_color.rgb, (v_param & 256u) != 0u);
+    \\    o_color = vec4(rgb, 1.0) * v_color.a * a;
     \\  } else if (v_kind == 6u) {
     \\    float d = sdSegment(v_local, v_sa, v_sb);
     \\    float cov = clamp(0.5 - (d - v_rad), 0.0, 1.0);
     \\    if (cov == 0.0) discard;
-    \\    vec3 rgb = (v_param & 2048u) != 0u ? u_wire.rgb : v_color.rgb;
-    \\    float opacity = (v_param & 256u) != 0u ? 1.0 : unpowered_opacity;
-    \\    o_color = vec4(rgb, 1.0) * v_color.a * opacity * cov;
+    \\    vec3 rgb = wireColor((v_param & 2048u) != 0u ? u_wire.rgb : v_color.rgb, (v_param & 256u) != 0u);
+    \\    o_color = vec4(rgb, 1.0) * v_color.a * cov;
     \\  } else if (v_kind == 4u) {
     \\    // Toggle: pill-shaped body in v_color, knob left (off) / right (on).
     \\    vec2 c = v_size * 0.5;
@@ -794,13 +801,13 @@ pub const sprite_fs =
     \\    float d1 = sdSegment(p, vec2(0.0, 1.0 / 6.0), vec2(0.2, 1.0 / 6.0));
     \\    float d2 = sdSegment(p, vec2(0.0, 5.0 / 6.0), vec2(0.2, 5.0 / 6.0));
     \\    float d3 = sdSegment(p, vec2(0.92, 0.5), vec2(1.0, 0.5));
-    \\    float o1 = (v_param & 1u) != 0u ? 1.0 : unpowered_opacity;
-    \\    float o2 = (v_param & 2u) != 0u ? 1.0 : unpowered_opacity;
-    \\    float o3 = (v_param & 4u) != 0u ? 1.0 : unpowered_opacity;
+    \\    vec3 c1 = wireColor(u_wire.rgb, (v_param & 1u) != 0u);
+    \\    vec3 c2 = wireColor(u_wire.rgb, (v_param & 2u) != 0u);
+    \\    vec3 c3 = wireColor(u_wire.rgb, (v_param & 4u) != 0u);
     \\    vec4 c = vec4(mix(u_bg.rgb, v_color.rgb, 0.12), 1.0) * fill_a;
-    \\    c = over(vec4(u_wire.rgb, 1.0) * o1 * clamp(0.5 - (d1 - 0.5 * pin_w) / px, 0.0, 1.0), c);
-    \\    c = over(vec4(u_wire.rgb, 1.0) * o2 * clamp(0.5 - (d2 - 0.5 * pin_w) / px, 0.0, 1.0), c);
-    \\    c = over(vec4(u_wire.rgb, 1.0) * o3 * clamp(0.5 - (d3 - 0.5 * pin_w) / px, 0.0, 1.0), c);
+    \\    c = over(vec4(c1, 1.0) * clamp(0.5 - (d1 - 0.5 * pin_w) / px, 0.0, 1.0), c);
+    \\    c = over(vec4(c2, 1.0) * clamp(0.5 - (d2 - 0.5 * pin_w) / px, 0.0, 1.0), c);
+    \\    c = over(vec4(c3, 1.0) * clamp(0.5 - (d3 - 0.5 * pin_w) / px, 0.0, 1.0), c);
     \\    c = over(vec4(v_color.rgb, 1.0) * line_a, c);
     \\    o_color = c * v_color.a;
     \\  } else {
